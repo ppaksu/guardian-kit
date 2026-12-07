@@ -2,6 +2,7 @@
 # Reports, tests, demo scripts, examples, secrets, and generated files stay local.
 /*
 !/.gitignore
+!/.env.example
 !/README.md
 !/guk
 !/Cargo.toml
