@@ -82,9 +82,9 @@ worker/target/debug/guardian-feed-worker worker/policy.local.json < GUARDIAN_JSO
 
 워커는 Geyser 이벤트를 받고 RPC 조회로 누락을 대사합니다. 정책에 맞는 제안은 Ack, 그 외 제안은 취소하며 결과를 다시 확인합니다. 권한 반환 요청은 **알림만 보내고 자동 승인하지 않습니다.** LLM 사건 분석도 읽기 전용 보조 기능으로, 온체인 승인 판단을 대신하지 않습니다.
 
-## Discord 웹훅 설정
+## .env 설정
 
-`.env.example`을 `.env`로 복사하고 `GUARDIAN_DISCORD_WEBHOOK_URL`에 실제 웹훅 URL을 입력하세요. 실행 전 같은 셸에서 `source .env`를 실행하면 됩니다. `.env`는 Git에 올라가지 않습니다.
+`.env.example`을 `.env`로 복사해 Discord 웹훅 URL을 입력하세요. LLM 분석을 쓸 때만 `OPENROUTER_API_KEY`도 입력합니다. `chmod 600 .env` 후 실행할 셸에서 `source .env`를 사용하세요. `.env`는 Git에서 제외됩니다.
 
 ## 지원 범위
 
