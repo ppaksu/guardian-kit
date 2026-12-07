@@ -1,0 +1,14 @@
+#!/usr/bin/env sh
+# Project-local short command; cargo builds the binary on first use.
+set -eu
+SOURCE=$0
+while [ -L "$SOURCE" ]; do
+  DIR=$(CDPATH= cd -- "$(dirname -- "$SOURCE")" && pwd)
+  LINK=$(readlink "$SOURCE")
+  case "$LINK" in
+    /*) SOURCE=$LINK ;;
+    *) SOURCE=$DIR/$LINK ;;
+  esac
+done
+ROOT=$(CDPATH= cd -- "$(dirname -- "$SOURCE")" && pwd)
+exec cargo run --quiet --manifest-path "$ROOT/worker/Cargo.toml" --bin gf -- "$@"

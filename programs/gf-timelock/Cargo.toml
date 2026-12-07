@@ -1,0 +1,23 @@
+[package]
+name = "gf-timelock"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.79"
+publish = false
+
+# Standalone workspace: keeps this program out of the root workspace (plugin, receiver).
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+no-entrypoint = []
+
+[dependencies]
+solana-program = "=2.1.21"
+
+[dev-dependencies]
+solana-program-test = "=2.1.21"
+solana-sdk = "=2.1.21"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

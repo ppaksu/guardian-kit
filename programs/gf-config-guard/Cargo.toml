@@ -1,0 +1,23 @@
+[package]
+name = "gf-config-guard"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+members = ["fixtures/solend"]
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+no-entrypoint = []
+
+[dependencies]
+solana-program = "=2.1.21"
+
+[dev-dependencies]
+gf-defi-demo = { path = "../gf-defi-demo", features = ["no-entrypoint"] }
+solana-program-test = "=2.1.21"
+solana-sdk = "=2.1.21"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
