@@ -547,7 +547,7 @@ def send_alert(url: str, genesis: str, case_id: str, signature: str, payload: st
         url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
         body = json.dumps({"content": message[:2000],
                            "allowed_mentions": {"parse": []}}, separators=(",", ":")).encode()
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "User-Agent": "GuardianKit/1.0"}
     else:
         body = json.dumps({"kind": "guardian_case_alert", "idempotency_key": dedup,
                            "case_id": case_id, "severity": alert["severity"],
@@ -558,7 +558,9 @@ def send_alert(url: str, genesis: str, case_id: str, signature: str, payload: st
         def redirect_request(self, _request, _fp, _code, _msg, _headers, _newurl):
             return None
 
-    with urllib.request.build_opener(NoRedirect).open(request, timeout=3) as response:
+    opener = urllib.request.build_opener(
+        NoRedirect, urllib.request.HTTPSHandler(context=rpc_ssl_context()))
+    with opener.open(request, timeout=3) as response:
         if not 200 <= response.status < 300:
             raise ValueError(f"http_status_{response.status}")
         if discord:
