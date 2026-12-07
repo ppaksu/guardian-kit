@@ -84,4 +84,4 @@ worker/target/debug/guardian-feed-worker worker/policy.local.json < GUARDIAN_JSO
 
 ## 지원 범위
 
-임의의 DeFi 프로토콜에 자동으로 붙는 범용 어댑터는 아닙니다. Save/Solend 호환 설정 코드는 현재 로컬넷 fixture 범위이며, 설정 가드의 Squads vault 반환 CLI는 지원하지 않습니다. 독립 guardian이 정직하게 운영된다는 전제도 필요합니다. 실제 프로토콜에 적용하기 전에는 해당 ABI·권한·업그레이드 경로를 별도로 검토해야 합니다. 상세 설계와 남은 항목은 [DESIGN.md](DESIGN.md), [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md)에 있습니다.
+임의의 DeFi 프로토콜에 자동으로 붙는 범용 어댑터는 아닙니다. Save/Solend 호환 설정 코드는 현재 로컬넷 fixture 범위이며, 설정 가드의 Squads vault 반환 CLI는 지원하지 않습니다. 독립 guardian이 정직하게 운영된다는 전제도 필요합니다. 실제 프로토콜에 적용하기 전에는 해당 ABI·권한·업그레이드 경로를 별도로 검토해야 합니다.
