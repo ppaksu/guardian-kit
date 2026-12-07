@@ -784,6 +784,7 @@ fn rotate<'a, 'b>(
     let recovery_signer = next_account_info(it)?;
     require(args.len() == 160, "bad rotate args")?;
     let mut cfg = load_config(program_id, config_ai)?;
+    require(!cfg.pending_active, "recovery pending")?;
     require(
         guardian_signer.is_signer && *guardian_signer.key == cfg.guardian,
         "current guardian must sign rotation",
@@ -796,6 +797,19 @@ fn rotate<'a, 'b>(
     let guardian = pk(args, 32);
     let recovery = [pk(args, 64), pk(args, 96), pk(args, 128)];
     validate_keys(&proposer, &guardian, &recovery)?;
+    if proposer != cfg.proposer || recovery != cfg.recovery {
+        require(
+            it.as_slice()
+                .iter()
+                .any(|account| account.is_signer && *account.key == cfg.proposer),
+            "current proposer must sign proposer or recovery rotation",
+        )?;
+    }
+    if proposer != cfg.proposer {
+        // Do not let proposals created by the outgoing proposer be Acked by
+        // the new roles after the rotation has removed that proposer.
+        cfg.min_executable_id = cfg.next_id;
+    }
     require_new_role_signatures(
         role_keys(&cfg.proposer, &cfg.guardian, &cfg.recovery),
         role_keys(&proposer, &guardian, &recovery),
@@ -810,7 +824,6 @@ fn rotate<'a, 'b>(
     cfg.proposer = proposer;
     cfg.guardian = guardian;
     cfg.recovery = recovery;
-    cfg.pending_active = false;
     cfg.pack(&mut config_ai.try_borrow_mut_data()?);
     msg!(
         "gf-timelock: roles rotated authority_epoch={}",
@@ -1096,8 +1109,7 @@ fn return_propose<'a, 'b>(
                 || (old.status == STATUS_PENDING
                     && (old.ack_epoch != cfg.authority_epoch
                         || old.expected_execution_epoch != cfg.execution_epoch
-                        || (old.ack_expiry_slot != 0
-                            && Clock::get()?.slot > old.ack_expiry_slot))),
+                        || (old.ack_expiry_slot != 0 && Clock::get()?.slot > old.ack_expiry_slot))),
             "return request active in current authority and execution epoch",
         )?;
         old.nonce

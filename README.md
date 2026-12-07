@@ -61,6 +61,8 @@ python3 scripts/run-submission-demo.py
 
 업그레이드 버퍼는 제안 전에 가드 PDA 권한으로 고정해야 합니다. guardian Ack는 제안 ID·코드 해시·만료 슬롯에 묶이고, 권한 반환 Ack는 수령인·nonce에 묶입니다. 반환에는 온체인 지연과 **수령인의 서명**이 필요하며, 반환 뒤 해당 가드 인스턴스는 종료됩니다.
 
+역할을 즉시 교체할 때 proposer 또는 복구 위원을 바꾸려면 **현재 proposer도 서명**해야 합니다. 복구가 대기 중이면 즉시 교체는 막히며, guardian의 명시적 거부 또는 지연 복구 완료 후 다시 시도할 수 있습니다. proposer 키를 잃었다면 2명의 복구 위원이 참여하는 지연 복구를 사용해야 하며, 이 경로는 guardian도 함께 교체합니다.
+
 Squads vault가 proposer이면 `./guk connect propose-upgrade-squads BUFFER --squads MULTISIG VAULT_INDEX` 또는 `./guk connect propose-return-squads RECIPIENT --squads MULTISIG VAULT_INDEX`로 제안을 올린 뒤 Squads에서 승인·실행합니다. 반환 수령인이 Squads vault 자체일 때는 `./guk connect propose-return-execute-squads --squads MULTISIG VAULT_INDEX`로 실행 제안을 만들고, Squads 승인·time lock 대기가 끝난 **뒤** guardian Ack를 보내 실행합니다. Ack가 만료되면 갱신해야 합니다.
 
 ## DeFi 설정과 워커
@@ -88,4 +90,4 @@ worker/target/debug/guardian-feed-worker worker/policy.local.json < GUARDIAN_JSO
 
 ## 지원 범위
 
-임의의 DeFi 프로토콜에 자동으로 붙는 범용 어댑터는 아닙니다. Save/Solend 호환 설정 코드는 현재 로컬넷 fixture 범위이며, 설정 가드의 Squads vault 반환 CLI는 지원하지 않습니다. 독립 guardian이 정직하게 운영된다는 전제도 필요합니다. 실제 프로토콜에 적용하기 전에는 해당 ABI·권한·업그레이드 경로를 별도로 검토해야 합니다.
+임의의 DeFi 프로토콜에 자동으로 붙는 범용 어댑터는 아닙니다. Save/Solend 호환 설정 코드는 현재 로컬넷 fixture 범위이며, 설정 가드의 Squads vault 반환 CLI는 지원하지 않습니다. **Token-2022 수수료 가드에는 아직 권한 반환 경로가 없으므로 장기 운영 mint에 연결하면 안 됩니다.** 독립 guardian이 정직하게 운영된다는 전제도 필요합니다. 실제 프로토콜에 적용하기 전에는 해당 ABI·권한·업그레이드 경로를 별도로 검토해야 합니다.

@@ -216,6 +216,19 @@ fn changed_role_metas(current: &[u8], new_roles: &[Pubkey; 5]) -> Result<Vec<Acc
     Ok(metas)
 }
 
+fn rotate_role_metas(current: &[u8], new_roles: &[Pubkey; 5]) -> Result<Vec<AccountMeta>, String> {
+    let mut metas = changed_role_metas(current, new_roles)?;
+    let old_proposer = Pubkey::try_from(&current[3..35]).map_err(|e| e.to_string())?;
+    let proposer_or_recovery_changes = [0, 2, 3, 4].into_iter().any(|index| {
+        let offset = [3, 35, 115, 147, 179][index];
+        &current[offset..offset + 32] != new_roles[index].as_ref()
+    });
+    if proposer_or_recovery_changes && !metas.iter().any(|meta| meta.pubkey == old_proposer) {
+        metas.push(AccountMeta::new_readonly(old_proposer, true));
+    }
+    Ok(metas)
+}
+
 fn account_bytes(rpc: &RpcClient, key: &Pubkey) -> Result<Vec<u8>, String> {
     rpc.get_account_data(key).map_err(|error| error.to_string())
 }
@@ -601,7 +614,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         "rotate" => {
             if args.len() < 12 {
-                return Err("rotate requires CURRENT_GUARDIAN_KEYPAIR CURRENT_RECOVERY_KEYPAIR NEW_PROPOSER NEW_GUARDIAN NEW_RECOVERY_1 NEW_RECOVERY_2 NEW_RECOVERY_3 [NEW_ROLE_KEYPAIR ...]".into());
+                return Err("rotate requires CURRENT_GUARDIAN_KEYPAIR CURRENT_RECOVERY_KEYPAIR NEW_PROPOSER NEW_GUARDIAN NEW_RECOVERY_1 NEW_RECOVERY_2 NEW_RECOVERY_3 [NEW_ROLE_KEYPAIR ...]; changing the proposer or recovery set also requires CURRENT_PROPOSER_KEYPAIR among the extra signers".into());
             }
             let guardian = load_keypair(&args[5])?;
             let recovery_signer = load_keypair(&args[6])?;
@@ -655,7 +668,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 AccountMeta::new_readonly(guardian, true),
                 AccountMeta::new_readonly(recovery_signer, true),
             ];
-            accounts.extend(changed_role_metas(&cfg, &new_roles)?);
+            accounts.extend(rotate_role_metas(&cfg, &new_roles)?);
             prepare_tx(
                 &rpc,
                 payer,
@@ -964,6 +977,44 @@ pub fn run(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proposer_change_requires_both_outgoing_and_incoming_signers() {
+        let old_roles = [
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        ];
+        let mut config = vec![0; CONFIG_LEN];
+        config[0] = 0xC1;
+        for (role, offset) in old_roles.iter().zip([3, 35, 115, 147, 179]) {
+            config[offset..offset + 32].copy_from_slice(role.as_ref());
+        }
+        let mut new_roles = old_roles;
+        new_roles[0] = Pubkey::new_unique();
+        let metas = rotate_role_metas(&config, &new_roles).unwrap();
+        assert_eq!(metas.len(), 2);
+        assert!(metas
+            .iter()
+            .any(|meta| meta.pubkey == old_roles[0] && meta.is_signer));
+        assert!(metas
+            .iter()
+            .any(|meta| meta.pubkey == new_roles[0] && meta.is_signer));
+
+        // Delayed recovery is the path used when the old proposer is lost.
+        // Its prepared transaction must never require that unavailable key.
+        let recovery_metas = changed_role_metas(&config, &new_roles).unwrap();
+        assert_eq!(recovery_metas.len(), 1);
+        assert_eq!(recovery_metas[0].pubkey, new_roles[0]);
+        new_roles = old_roles;
+        new_roles[3] = Pubkey::new_unique();
+        let rotation_metas = rotate_role_metas(&config, &new_roles).unwrap();
+        assert!(rotation_metas
+            .iter()
+            .any(|meta| meta.pubkey == old_roles[0]));
+    }
 
     #[test]
     fn prepared_role_change_accepts_separate_partial_signatures() {
