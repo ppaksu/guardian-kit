@@ -82,11 +82,9 @@ worker/target/debug/guardian-feed-worker worker/policy.local.json < GUARDIAN_JSO
 
 워커는 Geyser 이벤트를 받고 RPC 조회로 누락을 대사합니다. 정책에 맞는 제안은 Ack, 그 외 제안은 취소하며 결과를 다시 확인합니다. 권한 반환 요청은 **알림만 보내고 자동 승인하지 않습니다.** LLM 사건 분석도 읽기 전용 보조 기능으로, 온체인 승인 판단을 대신하지 않습니다.
 
-## Discord 사건 알림
+## Discord 웹훅 설정
 
-`.env.example`을 `.env`로 복사해 웹훅 URL을 채운 뒤, 같은 셸에서 `source .env`를 실행하세요. 실제 `.env`는 Git에 올리지 않습니다.
-
-실행 환경에 `GUARDIAN_DISCORD_WEBHOOK_URL`을 설정하고 파이프라인을 `--case-db`와 함께 실행하면, 확인된 취소·업그레이드/수수료 실행·재검사 불일치 사건을 Discord로 보냅니다. 웹훅 URL은 Git이나 정책 파일에 넣지 말고, 정책의 `alert_webhook_url`은 `null`로 둡니다. 알림은 별도 프로세스에서 재시도하며 차단·승인 판단을 기다리게 하지 않습니다. Discord 메시지는 `@everyone` 등의 자동 멘션을 허용하지 않습니다. 현재 건강 상태와 권한 반환 요청의 Discord 전송은 지원하지 않습니다.
+`.env.example`을 `.env`로 복사하고 `GUARDIAN_DISCORD_WEBHOOK_URL`에 실제 웹훅 URL을 입력하세요. 실행 전 같은 셸에서 `source .env`를 실행하면 됩니다. `.env`는 Git에 올라가지 않습니다.
 
 ## 지원 범위
 
