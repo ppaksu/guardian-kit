@@ -82,6 +82,10 @@ worker/target/debug/guardian-feed-worker worker/policy.local.json < GUARDIAN_JSO
 
 워커는 Geyser 이벤트를 받고 RPC 조회로 누락을 대사합니다. 정책에 맞는 제안은 Ack, 그 외 제안은 취소하며 결과를 다시 확인합니다. 권한 반환 요청은 **알림만 보내고 자동 승인하지 않습니다.** LLM 사건 분석도 읽기 전용 보조 기능으로, 온체인 승인 판단을 대신하지 않습니다.
 
+## Discord 사건 알림
+
+실행 환경에 `GUARDIAN_DISCORD_WEBHOOK_URL`을 설정하고 파이프라인을 `--case-db`와 함께 실행하면, 확인된 취소·업그레이드/수수료 실행·재검사 불일치 사건을 Discord로 보냅니다. 웹훅 URL은 Git이나 정책 파일에 넣지 말고, 정책의 `alert_webhook_url`은 `null`로 둡니다. 알림은 별도 프로세스에서 재시도하며 차단·승인 판단을 기다리게 하지 않습니다. Discord 메시지는 `@everyone` 등의 자동 멘션을 허용하지 않습니다. 현재 건강 상태와 권한 반환 요청의 Discord 전송은 지원하지 않습니다.
+
 ## 지원 범위
 
 임의의 DeFi 프로토콜에 자동으로 붙는 범용 어댑터는 아닙니다. Save/Solend 호환 설정 코드는 현재 로컬넷 fixture 범위이며, 설정 가드의 Squads vault 반환 CLI는 지원하지 않습니다. 독립 guardian이 정직하게 운영된다는 전제도 필요합니다. 실제 프로토콜에 적용하기 전에는 해당 ABI·권한·업그레이드 경로를 별도로 검토해야 합니다.

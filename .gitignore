@@ -1,5 +1,5 @@
-# Publish only the README, local CLI, Cargo manifests/locks, and core source.
-# Reports, tests, scripts, examples, secrets, and generated files stay local.
+# Publish only the README, local CLI, Cargo sources, and required runtime scripts.
+# Reports, tests, demo scripts, examples, secrets, and generated files stay local.
 /*
 !/.gitignore
 !/README.md
@@ -10,6 +10,12 @@
 !/receiver/
 !/worker/
 !/programs/
+!/scripts/
+
+/scripts/*
+!/scripts/guardian-cases.py
+!/scripts/run-guardian-pipeline.py
+!/scripts/solana-ws-feed.py
 
 /plugin/*
 !/plugin/Cargo.toml
