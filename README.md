@@ -84,7 +84,7 @@ worker/target/debug/guardian-feed-worker worker/policy.local.json < GUARDIAN_JSO
 
 ## .env 설정
 
-`.env.example`을 `.env`로 복사해 Discord 웹훅 URL을 입력하세요. LLM 분석을 쓸 때만 `OPENROUTER_API_KEY`도 입력합니다. `chmod 600 .env` 후 실행할 셸에서 `source .env`를 사용하세요. `.env`는 Git에서 제외됩니다.
+`.env.example`을 `.env`로 복사해 Discord 웹훅 URL을 입력하세요. LLM 분석을 쓸 때만 `LLM_API_KEY`도 입력합니다. `chmod 600 .env` 후 실행할 셸에서 `source .env`를 사용하세요. `.env`는 Git에서 제외됩니다.
 
 ## 지원 범위
 
