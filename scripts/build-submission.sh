@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the exact binaries used by the macOS Agave 2.1.21 submission demo.
+# Build the published Guardian Kit binaries with macOS Agave 2.1.21.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -68,7 +68,7 @@ CARGO_TARGET_DIR="$SBF_TARGET_DIR" cargo build-sbf --arch sbfv1 \
 CARGO_TARGET_DIR="$SBF_TARGET_DIR" cargo build-sbf --arch sbfv1 \
   --manifest-path programs/gf-defi-demo/Cargo.toml \
   --sbf-out-dir "$ROOT/programs/gf-defi-demo/target/deploy"
-cargo build --manifest-path worker/Cargo.toml --bins --example raw_upgrade
+cargo build --manifest-path worker/Cargo.toml --bins
 worker_strings=$(mktemp)
 trap 'rm -f "$worker_strings"' EXIT
 if ! strings worker/target/debug/guardian-feed-worker >"$worker_strings"; then
@@ -91,12 +91,11 @@ for artifact in \
   worker/target/debug/gfctl \
   worker/target/debug/gf-fee \
   worker/target/debug/gf-config \
-  worker/target/debug/gf \
-  worker/target/debug/examples/raw_upgrade; do
+  worker/target/debug/gf; do
   if [ ! -s "$artifact" ]; then
     echo "build did not produce required artifact: $artifact" >&2
     exit 1
   fi
 done
 
-echo "submission build passed: Agave 2.1.21 plugin, receiver, three SBF guards plus DeFi demo, worker, CLIs and localnet bypass probe"
+echo "submission build passed: Agave 2.1.21 plugin, receiver, three SBF guards plus DeFi demo, worker and CLIs"
