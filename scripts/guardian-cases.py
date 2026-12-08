@@ -524,6 +524,82 @@ def alert_webhook_url(discord: bool = False) -> str:
     return url
 
 
+def send_discord_message(message: str, url: str | None = None) -> str:
+    """Require Discord's message-creation receipt, not just an accepted POST."""
+    url = url or alert_webhook_url(True)
+    parts = urlsplit(url)
+    query = [(key, value) for key, value in parse_qsl(parts.query) if key != "wait"]
+    query.append(("wait", "true"))
+    url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+    body = json.dumps({"content": message[:2000],
+                       "allowed_mentions": {"parse": []}}, separators=(",", ":")).encode()
+    request = urllib.request.Request(
+        url, data=body,
+        headers={"Content-Type": "application/json", "User-Agent": "GuardianKit/1.0"})
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, _request, _fp, _code, _msg, _headers, _newurl):
+            return None
+
+    opener = urllib.request.build_opener(
+        NoRedirect, urllib.request.HTTPSHandler(context=rpc_ssl_context()))
+    with opener.open(request, timeout=3) as response:
+        if not 200 <= response.status < 300:
+            raise ValueError(f"http_status_{response.status}")
+        receipt = json.load(response)
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("id"), str):
+        raise ValueError("Discord did not confirm message creation")
+    return receipt["id"]
+
+
+def short_address(value: str | None) -> str:
+    if not isinstance(value, str) or len(value) <= 16:
+        return value or "알 수 없음"
+    return f"{value[:8]}…{value[-6:]}"
+
+
+def discord_case_message(alert: dict, case_id: str, signature: str) -> str:
+    result = alert["result"]
+    risk = {
+        "program_upgrade": "프로그램 업그레이드",
+        "withdraw_cap_change": "출금 한도 변경",
+        "oracle_change": "오라클 변경",
+        "collateral_change": "담보 자산 변경",
+        "transfer_fee_change": "토큰 전송 수수료 변경",
+    }.get(result.get("risk_type"), "운영 설정 변경")
+    assessment = result.get("assessment")
+    if assessment == "CANCEL_CONFIRMED":
+        title = "🛡️ **Guardian Kit · 변경 제안 취소 확인**"
+        outcome = "정책에 없는 변경 제안을 자동 취소했습니다."
+    elif assessment == "REINSPECTION_ACTION_DIVERGENCE":
+        title = "🚨 **Guardian Kit · 후속 상태 불일치**"
+        outcome = "이전 처리 결과와 현재 온체인 상태가 다릅니다. 즉시 확인이 필요합니다."
+    elif assessment == "EXECUTED_AFTER_ACK":
+        title = "ℹ️ **Guardian Kit · 승인된 변경 실행 확인**"
+        outcome = "승인된 변경의 실행이 확인됐습니다."
+    else:
+        title = "ℹ️ **Guardian Kit · 운영 변경 알림**"
+        outcome = "온체인 처리 결과를 확인했습니다."
+    lines = [title, f"**변경:** {risk}", f"**결과:** {outcome}"]
+    details = (result.get("evidence") or {}).get("proposal_fields") or {}
+    if (result.get("risk_type") == "withdraw_cap_change" and
+            details.get("operation_kind") == 3 and isinstance(details.get("value_hex"), str)):
+        try:
+            value = bytes.fromhex(details["value_hex"])
+            if len(value) == 32 and value[8:] == bytes(24):
+                lines.append(f"**제안 값:** {int.from_bytes(value[:8], 'little'):,}")
+        except ValueError:
+            pass
+    proposal = result.get("proposal") or case_id.rsplit(":", 1)[-1]
+    lines.append(f"**제안:** `{short_address(proposal)}`")
+    if result.get("recorded_action") and result.get("observed_status"):
+        lines.append(f"**재확인:** 기록={result['recorded_action']}, 현재={result['observed_status']}")
+    if signature and signature != "NO_TRANSACTION":
+        cluster = "?cluster=devnet" if result.get("genesis_hash") == (
+            "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG") else ""
+        lines.append(f"**거래 확인:** https://explorer.solana.com/tx/{signature}{cluster}")
+    return "\n".join(lines)
+
+
 def send_alert(url: str, genesis: str, case_id: str, signature: str, payload: str,
                alert_key: str = "", discord: bool = False) -> None:
     alert = json.loads(payload)
@@ -541,18 +617,12 @@ def send_alert(url: str, genesis: str, case_id: str, signature: str, payload: st
                     f" reinspection_slot={result['reinspection_context_slot']}"
                     " review_required=true")
     if discord:
-        parts = urlsplit(url)
-        query = [(key, value) for key, value in parse_qsl(parts.query) if key != "wait"]
-        query.append(("wait", "true"))
-        url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
-        body = json.dumps({"content": message[:2000],
-                           "allowed_mentions": {"parse": []}}, separators=(",", ":")).encode()
-        headers = {"Content-Type": "application/json", "User-Agent": "GuardianKit/1.0"}
-    else:
-        body = json.dumps({"kind": "guardian_case_alert", "idempotency_key": dedup,
-                           "case_id": case_id, "severity": alert["severity"],
-                           "content": message, "text": message}, separators=(",", ":")).encode()
-        headers = {"Content-Type": "application/json", "Idempotency-Key": dedup}
+        send_discord_message(discord_case_message(alert, case_id, signature), url)
+        return
+    body = json.dumps({"kind": "guardian_case_alert", "idempotency_key": dedup,
+                       "case_id": case_id, "severity": alert["severity"],
+                       "content": message, "text": message}, separators=(",", ":")).encode()
+    headers = {"Content-Type": "application/json", "Idempotency-Key": dedup}
     request = urllib.request.Request(url, data=body, headers=headers)
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, _request, _fp, _code, _msg, _headers, _newurl):
@@ -563,10 +633,6 @@ def send_alert(url: str, genesis: str, case_id: str, signature: str, payload: st
     with opener.open(request, timeout=3) as response:
         if not 200 <= response.status < 300:
             raise ValueError(f"http_status_{response.status}")
-        if discord:
-            receipt = json.load(response)
-            if not isinstance(receipt, dict) or not isinstance(receipt.get("id"), str):
-                raise ValueError("Discord did not confirm message creation")
 
 
 def alert_retry_delay(attempts: int, failure: urllib.error.HTTPError | None = None) -> int:

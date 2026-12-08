@@ -25,6 +25,7 @@ DEFAULT_RECEIVER = ROOT / "target/release/guardian-feed-receiver"
 DEFAULT_WORKER = ROOT / "worker/target/debug/guardian-feed-worker"
 WS_RECEIVER = ROOT / "scripts/solana-ws-feed.py"
 CASE_STORE = ROOT / "scripts/guardian-cases.py"
+LLM_DISPATCH = ROOT / "scripts/guardian-llm-dispatch.py"
 POLL_SECONDS = 0.1
 
 
@@ -46,6 +47,8 @@ def arguments():
                         help="reuse this private guardian-pipeline-* directory across external restarts")
     parser.add_argument("--case-db", type=Path,
                         help="enable an independent case-store process using this SQLite file")
+    parser.add_argument("--llm-discord", action="store_true",
+                        help="send optional read-only LLM follow-ups after Discord case alerts")
     parser.add_argument("--case-genesis-hash",
                         help="known network genesis hash for an offline case-store test")
     parser.add_argument("--heartbeat-timeout-secs", type=float, default=30,
@@ -54,6 +57,8 @@ def arguments():
 
 
 def check_inputs(args):
+    if args.llm_discord and args.case_db is None:
+        raise ValueError("--llm-discord requires --case-db")
     if not 1 <= args.heartbeat_timeout_secs <= 300:
         raise ValueError("heartbeat timeout must be between 1 and 300 seconds")
     if (args.socket is None) == (args.ws_url is None):
@@ -101,6 +106,8 @@ def check_inputs(args):
         args.case_discord_url = os.environ.get("GUARDIAN_DISCORD_WEBHOOK_URL") or None
         if args.case_discord_url and args.case_webhook_url:
             raise ValueError("choose Discord or generic alert webhook, not both")
+        if args.llm_discord and (not args.case_discord_url or not args.case_rpc_url):
+            raise ValueError("--llm-discord requires Discord and a live case RPC")
 
 
 class Supervisor:
@@ -143,6 +150,8 @@ class Supervisor:
                 names += ("reinspect",)
             if args.case_webhook_url or args.case_discord_url:
                 names += ("alerts",)
+            if args.llm_discord:
+                names += ("llm",)
         self.processes = dict.fromkeys(names)
         self.started_at = dict.fromkeys(names)
         self.failures = dict.fromkeys(names, 0)
@@ -242,6 +251,17 @@ class Supervisor:
             if self.args.case_genesis_hash:
                 command += ["--genesis-hash", self.args.case_genesis_hash]
             output_file = (self.run_dir / "reinspect.log").open("ab", buffering=0)
+            try:
+                process = subprocess.Popen(command, stdout=output_file,
+                                           stderr=subprocess.STDOUT,
+                                           pass_fds=(self.lock_fd,))
+            finally:
+                output_file.close()
+        elif name == "llm":
+            command = [sys.executable, str(LLM_DISPATCH), "--db", str(self.args.case_db),
+                       "--policy", str(self.args.worker_policy),
+                       "--rpc-url", self.args.case_rpc_url]
+            output_file = (self.run_dir / "llm.log").open("ab", buffering=0)
             try:
                 process = subprocess.Popen(command, stdout=output_file,
                                            stderr=subprocess.STDOUT,
@@ -416,6 +436,8 @@ class Supervisor:
                 self.start("cases")
                 if self.args.case_webhook_url or self.args.case_discord_url:
                     self.start("alerts")
+                if self.args.llm_discord:
+                    self.start("llm")
             while not self.stopping:
                 self.check_exits()
                 self.check_heartbeats()

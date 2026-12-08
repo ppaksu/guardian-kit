@@ -583,6 +583,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let recovery_delay: u64 = args[9]
                 .parse()
                 .map_err(|error: std::num::ParseIntError| error.to_string())?;
+            if delay < 300 || recovery_delay < 3000 || recovery_delay < delay {
+                return Err(
+                    "delay must be >=300 slots; recovery delay must be >=3000 slots and >= delay"
+                        .into(),
+                );
+            }
             let mut data = vec![0];
             let proposer = if args.len() == 14 {
                 parse_key(&args[13])?

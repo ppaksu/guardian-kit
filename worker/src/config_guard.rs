@@ -1,5 +1,8 @@
 //! Policy-driven guardian for the reviewed DeFi configuration adapter.
 //! It polls confirmed state even without feed events; account events only wake it sooner.
+use crate::operator_approval::{
+    Approval as ConfigApproval, Bundle as ApprovalBundle, CapEnvelope, Council, EnvelopeBundle,
+};
 use crate::{action_replay, cancel_replay, incident};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -14,15 +17,14 @@ use solana_client::{
 use solana_sdk::{
     account::Account,
     commitment_config::CommitmentConfig,
-    hash::Hash,
+    hash::{hashv, Hash},
     instruction::{AccountMeta, Instruction},
     pubkey::Pubkey,
-    signature::{read_keypair_file, Keypair, Signature, Signer},
+    signature::{Keypair, Signature, Signer},
     transaction::Transaction,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fs,
     str::FromStr,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -33,7 +35,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CONFIG_LEN: usize = 334;
+const CONFIG_LEN: usize = 350;
 const PROPOSAL_LEN: usize = 100;
 const MAX_PENDING_FEED_SLOTS: usize = 256;
 const FEED_SLOT_HINT_TTL: Duration = Duration::from_secs(5);
@@ -78,25 +80,17 @@ pub struct ConfigGuardFile {
     #[serde(default)]
     pub approved_changes: Vec<ConfigApproval>,
     #[serde(default)]
+    pub signed_cap_envelopes: Vec<CapEnvelope>,
+    #[serde(default)]
     pub quarantine_until_slot: u64,
     #[serde(default)]
     pub quarantine_incident: Option<String>,
 }
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ConfigApproval {
-    pub id: u64,
-    pub kind: u8,
-    pub value_hex: String,
-    pub expires_at_slot: u64,
-    #[serde(default)]
-    pub review_seconds: u64,
-}
 
 fn config_review_ready(
-    seen: &mut HashMap<Pubkey, (ConfigApproval, String, Instant)>,
+    seen: &mut HashMap<Pubkey, (Authorization, String, Instant)>,
     proposal: Pubkey,
-    approval: &ConfigApproval,
+    approval: &Authorization,
     policy_raw: &str,
     now: Instant,
 ) -> bool {
@@ -114,7 +108,7 @@ fn config_review_ready(
     if review.0 != *approval || review.1 != policy_raw {
         *review = (approval.clone(), policy_raw.to_owned(), now);
     }
-    now.saturating_duration_since(review.2) >= Duration::from_secs(approval.review_seconds)
+    now.saturating_duration_since(review.2) >= Duration::from_secs(approval.review_seconds())
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -140,24 +134,87 @@ fn key(data: &[u8], offset: usize) -> Pubkey {
 fn number(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
 }
-fn approvals(file: &ConfigGuardFile) -> Result<HashMap<u64, ConfigApproval>, String> {
+fn approvals(
+    file: &ConfigGuardFile,
+    council: &Council,
+    genesis: &Hash,
+) -> Result<HashMap<u64, ConfigApproval>, String> {
     let mut out = HashMap::new();
     for entry in &file.approved_changes {
-        let bytes = hex::decode(&entry.value_hex).map_err(|e| e.to_string())?;
-        if bytes.len() != 32
-            || !(1..=4).contains(&entry.kind)
-            || bytes == [0; 32]
-            || (entry.kind == 3 && number(&bytes, 0) == 0)
-            || entry.expires_at_slot == 0
-            || entry.review_seconds > 86_400
-        {
-            return Err(format!("invalid DeFi approval {}", entry.id));
-        }
-        if out.insert(entry.id, entry.clone()).is_some() {
+        council
+            .verify(
+                &ApprovalBundle {
+                    program: file.program.clone(),
+                    config_account: file.config_account.clone(),
+                    state: file.state.clone(),
+                    approval: entry.clone(),
+                },
+                genesis,
+            )
+            .map_err(|error| format!("invalid DeFi approval {}: {error}", entry.id))?;
+        // Signatures are checked once when the policy is loaded. The hot scan
+        // only needs the authenticated fields, not the signature blobs.
+        let mut accepted = entry.clone();
+        accepted.operator_signatures.clear();
+        accepted.genesis_hash.clear();
+        if out.insert(entry.id, accepted).is_some() {
             return Err(format!("duplicate DeFi approval {}", entry.id));
         }
     }
     Ok(out)
+}
+fn cap_envelope(
+    file: &ConfigGuardFile,
+    council: &Council,
+    genesis: &Hash,
+) -> Result<Option<CapEnvelope>, String> {
+    if file.signed_cap_envelopes.len() > 1 {
+        return Err("only one active Solend cap envelope is allowed".into());
+    }
+    let Some(envelope) = file.signed_cap_envelopes.first() else {
+        return Ok(None);
+    };
+    council.verify_envelope(
+        &EnvelopeBundle {
+            program: file.program.clone(),
+            config_account: file.config_account.clone(),
+            state: file.state.clone(),
+            envelope: envelope.clone(),
+        },
+        genesis,
+    )?;
+    let mut accepted = envelope.clone();
+    accepted.operator_signatures.clear();
+    accepted.genesis_hash.clear();
+    Ok(Some(accepted))
+}
+fn auto_decrease_floor_for_state(state: Pubkey) -> Result<Option<u64>, String> {
+    let Ok(raw) = std::env::var("GUARDIAN_AUTO_DECREASE_FLOORS") else {
+        return Ok(None);
+    };
+    parse_auto_decrease_floors(&raw, state)
+}
+fn parse_auto_decrease_floors(raw: &str, state: Pubkey) -> Result<Option<u64>, String> {
+    let mut found = None;
+    let mut states = HashSet::new();
+    for entry in raw.split(',') {
+        let (address, value) = entry
+            .split_once('=')
+            .ok_or("invalid GUARDIAN_AUTO_DECREASE_FLOORS entry")?;
+        let address =
+            Pubkey::from_str(address.trim()).map_err(|_| "invalid auto-decrease state key")?;
+        let floor: u64 = value
+            .trim()
+            .parse()
+            .map_err(|_| "invalid auto-decrease floor")?;
+        if floor == 0 || !states.insert(address) {
+            return Err("auto-decrease floors must be positive and states unique".into());
+        }
+        if address == state {
+            found = Some(floor);
+        }
+    }
+    Ok(found)
 }
 fn validate_quarantine(file: &ConfigGuardFile) -> Result<(), String> {
     match (&file.quarantine_incident, file.quarantine_until_slot) {
@@ -182,6 +239,7 @@ fn approval_allowed(
 ) -> bool {
     approval.is_some_and(|approval| {
         now >= quarantine_until
+            && approval.execution_epoch == proposal.epoch
             && approval.kind == proposal.kind
             && approval
                 .value_hex
@@ -189,7 +247,142 @@ fn approval_allowed(
             && approval.expires_at_slot >= now.max(proposal.eta)
     })
 }
-pub fn validate_guard_files(files: &[ConfigGuardFile]) -> Result<(), String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Authorization {
+    Exact(ConfigApproval),
+    CapEnvelope(CapEnvelope),
+    AutoDecrease {
+        floor: u64,
+        prior_cap: u64,
+        expires_at_slot: u64,
+    },
+}
+impl Authorization {
+    fn lane(&self) -> &'static str {
+        match self {
+            Self::Exact(_) => "exact_quorum",
+            Self::CapEnvelope(_) => "signed_cap_envelope",
+            Self::AutoDecrease { .. } => "auto_cap_decrease",
+        }
+    }
+    fn expires_at_slot(&self) -> u64 {
+        match self {
+            Self::Exact(a) => a.expires_at_slot,
+            Self::CapEnvelope(e) => e.expires_at_slot,
+            Self::AutoDecrease {
+                expires_at_slot, ..
+            } => *expires_at_slot,
+        }
+    }
+    fn review_seconds(&self) -> u64 {
+        match self {
+            Self::Exact(a) => a.review_seconds,
+            Self::CapEnvelope(e) => e.review_seconds,
+            Self::AutoDecrease { .. } => 0,
+        }
+    }
+}
+
+fn solend_cap_before(
+    account: Option<&Account>,
+    guard_program: Pubkey,
+    target_program: Pubkey,
+    state: Pubkey,
+    proposal: &Proposal,
+) -> Option<u64> {
+    let account = account?;
+    let data = &account.data;
+    let authority =
+        Pubkey::find_program_address(&[b"op-authority", state.as_ref()], &guard_program).0;
+    let risk =
+        Pubkey::find_program_address(&[b"op-risk-authority", state.as_ref()], &guard_program).0;
+    if account.owner != target_program
+        || data.len() != 290
+        || data[0] != 1
+        || proposal.kind != 3
+        || data[2..34] != authority.to_bytes()
+        || data[250..282] != risk.to_bytes()
+        || !(1..=600).contains(&number(data, 170))
+    {
+        return None;
+    }
+    let prior_cap = number(data, 162);
+    if prior_cap == 0
+        || proposal.value[8..32]
+            != hashv(&[
+                b"gf-solend-admin-state-v2",
+                &data[162..170],
+                &data[170..178],
+                &data[218..250],
+                &data[250..282],
+            ])
+            .to_bytes()[..24]
+    {
+        return None;
+    }
+    Some(prior_cap)
+}
+
+fn authorization_for(
+    exact: Option<&ConfigApproval>,
+    envelope: Option<&CapEnvelope>,
+    floor: Option<u64>,
+    proposal: &Proposal,
+    now: u64,
+    quarantine_until: u64,
+    target_kind: u8,
+    automation_supported: bool,
+    authorization_nonce: u64,
+    guard_program: Pubkey,
+    target_program: Pubkey,
+    state: Pubkey,
+    market: Option<&Account>,
+) -> Option<Authorization> {
+    if now < quarantine_until {
+        return None;
+    }
+    if exact.is_some_and(|approval| approval.authorization_nonce == authorization_nonce)
+        && approval_allowed(exact, proposal, now, quarantine_until)
+    {
+        return exact.cloned().map(Authorization::Exact);
+    }
+    // There is no automatic lane for the demo target, oracle/collateral or
+    // authority return. A Solend proposal must carry the exact live snapshot.
+    if target_kind != 1 || !automation_supported || proposal.kind != 3 {
+        return None;
+    }
+    let prior = solend_cap_before(market, guard_program, target_program, state, proposal)?;
+    let new_cap = number(&proposal.value, 0);
+    if new_cap == 0 {
+        return None;
+    }
+    if let Some(floor) = floor {
+        if new_cap < prior && new_cap >= floor && now <= proposal.eta.saturating_add(150) {
+            return Some(Authorization::AutoDecrease {
+                floor,
+                prior_cap: prior,
+                expires_at_slot: proposal.eta.saturating_add(150),
+            });
+        }
+    }
+    let e = envelope?;
+    let max_step = (prior as u128) * (e.max_step_bps as u128) / 10_000;
+    (new_cap > prior
+        && e.authorization_nonce == authorization_nonce
+        && e.created_at_slot <= now
+        && proposal.epoch >= e.epoch_start
+        && proposal.epoch <= e.epoch_end
+        && new_cap >= e.min_cap
+        && new_cap <= e.max_cap
+        && (new_cap - prior) as u128 <= max_step
+        && e.expires_at_slot >= now.max(proposal.eta))
+    .then(|| Authorization::CapEnvelope(e.clone()))
+}
+pub fn validate_guard_files(
+    files: &[ConfigGuardFile],
+    council: &Council,
+    genesis: &Hash,
+) -> Result<(), String> {
     let mut states = HashSet::new();
     let mut configs = HashSet::new();
     for file in files {
@@ -202,7 +395,8 @@ pub fn validate_guard_files(files: &[ConfigGuardFile]) -> Result<(), String> {
         if !states.insert(state) || !configs.insert((program, config)) {
             return Err("duplicate DeFi config guard".into());
         }
-        approvals(file)?;
+        approvals(file, council, genesis)?;
+        cap_envelope(file, council, genesis)?;
         validate_quarantine(file)?;
     }
     Ok(())
@@ -211,13 +405,19 @@ pub fn validate_guard_files(files: &[ConfigGuardFile]) -> Result<(), String> {
 #[derive(Clone, Copy)]
 struct Config {
     released: bool,
+    admin: Pubkey,
     guardian: Pubkey,
     state: Pubkey,
+    target_program: Pubkey,
+    target_kind: u8,
+    automation_supported: bool,
+    authorization_nonce: u64,
     min_id: u64,
     epoch: u64,
     pending_recovery: bool,
     pending_recovery_nonce: u64,
     pending_recovery_ready_slot: u64,
+    admin_recovery_expires_slot: u64,
 }
 fn parse_config(
     account: &Account,
@@ -236,14 +436,23 @@ fn parse_config(
     }
     Ok(Config {
         released: data[0] == 0xC8,
+        admin: key(data, 3),
         guardian: key(data, 35),
         state,
+        target_program: key(data, 67),
+        target_kind: data[332],
+        automation_supported: data[333] & 2 != 0,
+        authorization_nonce: number(data, 342),
         min_id: number(data, 147),
         epoch: number(data, 155),
         pending_recovery: data[323] == 1,
         pending_recovery_nonce: number(data, 315),
         pending_recovery_ready_slot: number(data, 307),
+        admin_recovery_expires_slot: number(data, 334),
     })
+}
+fn admin_recovery_pending(config: &Config, slot: u64) -> bool {
+    config.admin_recovery_expires_slot != 0 && slot <= config.admin_recovery_expires_slot
 }
 #[derive(Clone, Copy)]
 struct Proposal {
@@ -296,6 +505,7 @@ struct Health {
 struct ValidatedPolicy {
     raw: String,
     approvals: HashMap<u64, ConfigApproval>,
+    cap_envelope: Option<CapEnvelope>,
     quarantine_until_slot: u64,
 }
 #[derive(Clone)]
@@ -319,7 +529,7 @@ fn start_confirmation_worker(
     thread::spawn(move || {
         let rpc = RpcClient::new_with_timeout_and_commitment(
             rpc_url,
-            Duration::from_secs(3),
+            Duration::from_secs(5),
             CommitmentConfig::confirmed(),
         );
         while let Ok(snapshot) = input.recv() {
@@ -374,6 +584,8 @@ pub struct Handle {
     pending_feed_slots: Mutex<VecDeque<(u64, Instant, Pubkey)>>,
     slot_wake_enabled: bool,
     released: Arc<AtomicBool>,
+    council: Council,
+    genesis: Hash,
 }
 impl Handle {
     pub fn start(
@@ -383,17 +595,24 @@ impl Handle {
         active_policy_raw: Arc<RwLock<String>>,
         guardian_path: &str,
         file: &ConfigGuardFile,
+        council: &Council,
+        genesis: Hash,
         replay: Vec<action_replay::Record>,
     ) -> Result<Self, String> {
         let program = Pubkey::from_str(&file.program).map_err(|e| e.to_string())?;
         let config = Pubkey::from_str(&file.config_account).map_err(|e| e.to_string())?;
         let state = Pubkey::from_str(&file.state).map_err(|e| e.to_string())?;
-        let guardian = read_keypair_file(guardian_path).map_err(|e| e.to_string())?;
+        let guardian = crate::local_file::read_keypair(guardian_path)?;
+        if council.is_member(guardian.pubkey()) {
+            return Err("operator approval key must be independent of guardian key".into());
+        }
         let approved = Arc::new(RwLock::new(ValidatedPolicy {
             raw: policy_raw,
-            approvals: approvals(file)?,
+            approvals: approvals(file, council, &genesis)?,
+            cap_envelope: cap_envelope(file, council, &genesis)?,
             quarantine_until_slot: file.quarantine_until_slot,
         }));
+        let auto_decrease_floor = auto_decrease_floor_for_state(state)?;
         let health = Arc::new(Mutex::new(Health::default()));
         let released = Arc::new(AtomicBool::new(false));
         let released_thread = Arc::clone(&released);
@@ -403,6 +622,8 @@ impl Handle {
         let sender = Arc::new(sender);
         let approvals_thread = Arc::clone(&approved);
         let active_policy_thread = Arc::clone(&active_policy_raw);
+        let council_thread = council.clone();
+        let auto_decrease_floor_thread = auto_decrease_floor;
         let health_thread = Arc::clone(&health);
         let confirmation_wake = {
             #[cfg(feature = "test-hooks")]
@@ -436,7 +657,7 @@ impl Handle {
                     )
                 })
                 .collect();
-            let mut review_started: HashMap<Pubkey, (ConfigApproval, String, Instant)> =
+            let mut review_started: HashMap<Pubkey, (Authorization, String, Instant)> =
                 HashMap::new();
             let mut last_recovery_veto: Option<(u64, Instant)> = None;
             let confirmation_rpc_url = rpc_url.clone();
@@ -448,7 +669,7 @@ impl Handle {
             );
             let rpc = RpcClient::new_with_timeout_and_commitment(
                 rpc_url,
-                Duration::from_secs(3),
+                Duration::from_secs(5),
                 CommitmentConfig::confirmed(),
             );
             let mut last_full_scan = Instant::now();
@@ -485,6 +706,8 @@ impl Handle {
                         config,
                         state,
                         &guardian,
+                        &council_thread,
+                        auto_decrease_floor_thread,
                         &approvals_thread,
                         &active_policy_thread,
                         &mut pending,
@@ -635,6 +858,8 @@ impl Handle {
                 }
             },
             released,
+            council: council.clone(),
+            genesis,
         })
     }
     pub fn on_event(&self, value: &Value) {
@@ -756,7 +981,7 @@ impl Handle {
         if self.is_released() {
             return Ok(());
         }
-        let next = approvals(file)?;
+        let next = approvals(file, &self.council, &self.genesis)?;
         validate_quarantine(file)?;
         *self
             .policy
@@ -764,6 +989,7 @@ impl Handle {
             .map_err(|_| "DeFi policy lock poisoned")? = ValidatedPolicy {
             raw: raw.to_owned(),
             approvals: next,
+            cap_envelope: cap_envelope(file, &self.council, &self.genesis)?,
             quarantine_until_slot: file.quarantine_until_slot,
         };
         let _ = self.sender.try_send(ScanRequest::Full);
@@ -805,22 +1031,32 @@ fn accepted_approvals(
     path: &str,
     shared: &RwLock<ValidatedPolicy>,
     active_policy_raw: &RwLock<String>,
-) -> Result<(HashMap<u64, ConfigApproval>, String, u64), String> {
+) -> Result<
+    (
+        HashMap<u64, ConfigApproval>,
+        Option<CapEnvelope>,
+        String,
+        u64,
+    ),
+    String,
+> {
     let active = active_policy_raw
         .read()
         .map_err(|_| "active policy lock is unavailable")?;
     if active.is_empty() {
         // Invalid/missing policy is an emergency denial, not a reason to
         // preserve approvals that may already have produced an onchain Ack.
-        return Ok((HashMap::new(), String::new(), u64::MAX));
+        return Ok((HashMap::new(), None, String::new(), u64::MAX));
     }
-    let raw = fs::read_to_string(path).map_err(|e| format!("cannot read DeFi policy: {e}"))?;
+    let raw = crate::local_file::read_private(path)
+        .map_err(|e| format!("cannot read DeFi policy: {e}"))?;
     let policy = shared.read().map_err(|_| "DeFi policy lock poisoned")?;
     if raw != policy.raw || policy.raw != *active {
         return Err("DeFi policy changed before main worker validated its revision".into());
     }
     Ok((
         policy.approvals.clone(),
+        policy.cap_envelope.clone(),
         policy.raw.clone(),
         policy.quarantine_until_slot,
     ))
@@ -1076,10 +1312,12 @@ fn scan_once(
     config_key: Pubkey,
     state: Pubkey,
     guardian: &Keypair,
+    council: &Council,
+    auto_decrease_floor: Option<u64>,
     policy: &RwLock<ValidatedPolicy>,
     active_policy_raw: &RwLock<String>,
     pending: &mut HashMap<Signature, PendingAction>,
-    review_started: &mut HashMap<Pubkey, (ConfigApproval, String, Instant)>,
+    review_started: &mut HashMap<Pubkey, (Authorization, String, Instant)>,
     last_recovery_veto: &mut Option<(u64, Instant)>,
     targets: Option<&[Pubkey]>,
     confirmed_proposal_hint: bool,
@@ -1095,6 +1333,7 @@ fn scan_once(
             if let Some(targets) = targets {
                 addresses.extend_from_slice(targets);
             }
+            addresses.push(state);
             #[cfg(feature = "test-hooks")]
             let parallel_full_reads =
                 std::env::var("GUARDIAN_TEST_DEFI_PARALLEL_FULL_OFF").as_deref() != Ok("1");
@@ -1267,6 +1506,7 @@ fn scan_once(
             }
         }
     };
+    let market = snapshot.value.last().and_then(Option::as_ref);
     // A confirmed blockhash response carries the slot used for policy expiry
     // checks. Fetch it only when a proposal actually needs a decision.
     // A speculative hash is only usable if its confirmed context is at least
@@ -1323,18 +1563,33 @@ fn scan_once(
         }
         let (now, blockhash, last_valid_block_height) =
             latest.ok_or("DeFi proposal has no confirmed blockhash")?;
-        let (approvals, accepted_raw, quarantine_until) =
+        let (approvals, envelope, accepted_raw, quarantine_until) =
             accepted_approvals(policy_path, policy, active_policy_raw)?;
-        let allowed = approval_allowed(
-            approvals.get(&proposal.id),
-            &proposal,
-            now,
-            quarantine_until,
-        );
-        let deadline = approvals
-            .get(&proposal.id)
-            .map(|a| a.expires_at_slot)
-            .unwrap_or(0);
+        let authorization = (!council.is_member(config.admin)
+            && !council.is_member(config.guardian)
+            && !admin_recovery_pending(&config, snapshot.context.slot))
+        .then(|| {
+            authorization_for(
+                approvals.get(&proposal.id),
+                envelope.as_ref(),
+                auto_decrease_floor,
+                &proposal,
+                now,
+                quarantine_until,
+                config.target_kind,
+                config.automation_supported,
+                config.authorization_nonce,
+                program,
+                config.target_program,
+                state,
+                market,
+            )
+        })
+        .flatten();
+        let allowed = authorization.is_some();
+        let deadline = authorization
+            .as_ref()
+            .map_or(0, Authorization::expires_at_slot);
         if allowed && proposal.ack_expiry >= now && proposal.ack_expiry > 0 {
             review_started.remove(&proposal_key);
             continue;
@@ -1343,9 +1598,9 @@ fn scan_once(
             continue;
         }
         if allowed {
-            let approval = approvals
-                .get(&proposal.id)
-                .expect("allowed approval exists");
+            let approval = authorization
+                .as_ref()
+                .expect("allowed authorization exists");
             let review_started_now = review_started
                 .get(&proposal_key)
                 .is_none_or(|(previous, raw, _)| previous != approval || raw != &accepted_raw);
@@ -1356,7 +1611,7 @@ fn scan_once(
                 &accepted_raw,
                 Instant::now(),
             ) {
-                if review_started_now && approval.review_seconds > 0 {
+                if review_started_now && approval.review_seconds() > 0 {
                     println!(
                         "{}",
                         json!({
@@ -1364,17 +1619,23 @@ fn scan_once(
                             "protocol": "defi_admin",
                             "proposal": proposal_key.to_string(),
                             "proposal_id": proposal.id,
-                            "review_seconds": approval.review_seconds,
-                            "expires_at_slot": approval.expires_at_slot,
+                            "review_seconds": approval.review_seconds(),
+                            "expires_at_slot": approval.expires_at_slot(),
+                            "authorization_lane": approval.lane(),
                             "observed_unix_ns": crate::unix_ns(),
                         })
                     );
                 }
                 continue;
             }
+            // Keep the on-chain Ack window short. Before this window, a
+            // revoked approval or RPC outage cannot leave an executable Ack.
+            if !crate::ack_window_open(now, proposal.eta) {
+                continue;
+            }
             // A policy edit observed before signing must defer the Ack. The
             // next scan will load and evaluate the new revision instead.
-            if fs::read_to_string(policy_path).map_err(|e| e.to_string())? != accepted_raw {
+            if crate::local_file::read_private(policy_path)? != accepted_raw {
                 continue;
             }
         } else {
@@ -1384,11 +1645,26 @@ fn scan_once(
         // so a revoke and an Ack have an unambiguous local ordering.
         let _ack_policy_lock = if allowed {
             let lock = crate::policy_lock::try_lock_policy(std::path::Path::new(policy_path))?;
-            let (current, current_raw, current_quarantine_until) =
+            let (current, current_envelope, current_raw, current_quarantine_until) =
                 accepted_approvals(policy_path, policy, active_policy_raw)?;
+            let current_authorization = authorization_for(
+                current.get(&proposal.id),
+                current_envelope.as_ref(),
+                auto_decrease_floor,
+                &proposal,
+                now,
+                current_quarantine_until,
+                config.target_kind,
+                config.automation_supported,
+                config.authorization_nonce,
+                program,
+                config.target_program,
+                state,
+                market,
+            );
             if current_raw != accepted_raw
                 || now < current_quarantine_until
-                || current.get(&proposal.id) != approvals.get(&proposal.id)
+                || current_authorization != authorization
             {
                 continue;
             }
@@ -1497,6 +1773,7 @@ fn scan_once(
                 "target_count":targets.map_or(0, <[Pubkey]>::len),
                 "proposal":proposal_key.to_string(), "id":proposal.id,
                 "action":tag, "signature":tx.signatures[0].to_string(),
+                "authorization_lane":authorization.as_ref().map(Authorization::lane),
                 "scan_started_unix_ns":scan_started_unix_ns,
                 "send_response_unix_ns":crate::unix_ns(),
                 "reconcile_ms":reconcile_ms, "config_read_ms":config_read_ms,
@@ -1548,6 +1825,7 @@ fn scan_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn blockhash_context_must_not_regress_behind_config_snapshot() {
@@ -1644,17 +1922,47 @@ mod tests {
     }
 
     #[test]
+    fn admin_recovery_blocks_until_bounded_expiry_without_extra_rpc() {
+        let config = Config {
+            released: false,
+            admin: Pubkey::new_unique(),
+            guardian: Pubkey::new_unique(),
+            state: Pubkey::new_unique(),
+            target_program: Pubkey::new_unique(),
+            target_kind: 0,
+            automation_supported: true,
+            authorization_nonce: 0,
+            min_id: 0,
+            epoch: 1,
+            pending_recovery: false,
+            pending_recovery_nonce: 0,
+            pending_recovery_ready_slot: 0,
+            admin_recovery_expires_slot: 6000,
+        };
+        assert!(admin_recovery_pending(&config, 6000));
+        assert!(!admin_recovery_pending(&config, 6001));
+        let mut cleared = config;
+        cleared.admin_recovery_expires_slot = 0;
+        assert!(!admin_recovery_pending(&cleared, 0));
+    }
+
+    #[test]
     fn defi_review_waits_and_restarts_on_policy_revision() {
         let proposal = Pubkey::new_unique();
         let now = Instant::now();
         let mut seen = HashMap::new();
         let approval = ConfigApproval {
             id: 7,
+            execution_epoch: 1,
+            authorization_nonce: 0,
             kind: 3,
             value_hex: "01".to_owned() + &"00".repeat(31),
             expires_at_slot: 1000,
             review_seconds: 60,
+            genesis_hash: String::new(),
+            operator_signatures: Vec::new(),
         };
+        let approval = Authorization::Exact(approval);
         assert!(!config_review_ready(
             &mut seen, proposal, &approval, "rev=1", now
         ));
@@ -1679,6 +1987,9 @@ mod tests {
         let program = Pubkey::new_unique();
         let state = Pubkey::new_unique();
         let config = Pubkey::find_program_address(&[b"op-config", state.as_ref()], &program).0;
+        let genesis = Hash::new_unique();
+        let operator = Keypair::new();
+        let council = Council::new(&operator.pubkey().to_string(), 1).unwrap();
         let mut file = ConfigGuardFile {
             program: program.to_string(),
             config_account: config.to_string(),
@@ -1686,18 +1997,35 @@ mod tests {
             guardian_keypair: None,
             approved_changes: vec![ConfigApproval {
                 id: 0,
+                execution_epoch: 1,
+                authorization_nonce: 0,
                 kind: 3,
                 value_hex: "00".repeat(32),
                 expires_at_slot: 100,
                 review_seconds: 0,
+                genesis_hash: genesis.to_string(),
+                operator_signatures: Vec::new(),
             }],
+            signed_cap_envelopes: Vec::new(),
             quarantine_until_slot: 0,
             quarantine_incident: None,
         };
-        assert!(validate_guard_files(&[file.clone()]).is_err());
+        assert!(validate_guard_files(&[file.clone()], &council, &genesis).is_err());
         file.approved_changes[0].value_hex = "01".to_string() + &"00".repeat(31);
-        assert!(validate_guard_files(&[file.clone()]).is_ok());
-        assert!(validate_guard_files(&[file.clone(), file]).is_err());
+        assert!(validate_guard_files(&[file.clone()], &council, &genesis).is_err());
+        let mut bundle = ApprovalBundle {
+            program: file.program.clone(),
+            config_account: file.config_account.clone(),
+            state: file.state.clone(),
+            approval: file.approved_changes[0].clone(),
+        };
+        bundle.sign(&operator).unwrap();
+        file.approved_changes[0] = bundle.approval;
+        assert!(validate_guard_files(&[file.clone()], &council, &genesis).is_ok());
+        let mut forged = file.clone();
+        forged.approved_changes[0].value_hex = "63".to_string() + &"00".repeat(31);
+        assert!(validate_guard_files(&[forged], &council, &genesis).is_err());
+        assert!(validate_guard_files(&[file.clone(), file], &council, &genesis).is_err());
     }
 
     #[test]
@@ -1708,6 +2036,7 @@ mod tests {
             state: Pubkey::new_unique().to_string(),
             guardian_keypair: None,
             approved_changes: Vec::new(),
+            signed_cap_envelopes: Vec::new(),
             quarantine_until_slot: 200,
             quarantine_incident: Some("incident:42".into()),
         };
@@ -1723,19 +2052,300 @@ mod tests {
         };
         let approval = ConfigApproval {
             id: 1,
+            execution_epoch: 0,
+            authorization_nonce: 0,
             kind: 3,
             value_hex: hex::encode(proposal.value),
             expires_at_slot: 250,
             review_seconds: 0,
+            genesis_hash: String::new(),
+            operator_signatures: Vec::new(),
         };
         assert!(!approval_allowed(Some(&approval), &proposal, 180, 200));
         assert!(approval_allowed(Some(&approval), &proposal, 200, 200));
+        let mut stale_epoch = approval.clone();
+        stale_epoch.execution_epoch += 1;
+        assert!(!approval_allowed(Some(&stale_epoch), &proposal, 200, 200));
         // The CLI clears approvals when quarantine is set, so expiry alone
         // cannot restore an old Ack: an operator must publish a new approval.
         assert!(!approval_allowed(None, &proposal, 200, 200));
         let mut bad = file;
         bad.quarantine_incident = Some("attacker\nvalue".into());
         assert!(validate_quarantine(&bad).is_err());
+    }
+
+    #[test]
+    fn cap_automation_only_accepts_snapshot_bound_decrease_or_bounded_increase() {
+        let guard = Pubkey::new_unique();
+        let state = Pubkey::new_unique();
+        let target = Pubkey::new_unique();
+        let mut data = vec![0u8; 290];
+        data[0] = 1;
+        data[2..34].copy_from_slice(
+            Pubkey::find_program_address(&[b"op-authority", state.as_ref()], &guard)
+                .0
+                .as_ref(),
+        );
+        data[162..170].copy_from_slice(&10u64.to_le_bytes());
+        data[170..178].copy_from_slice(&100u64.to_le_bytes());
+        data[250..282].copy_from_slice(
+            Pubkey::find_program_address(&[b"op-risk-authority", state.as_ref()], &guard)
+                .0
+                .as_ref(),
+        );
+        let market = Account {
+            owner: target,
+            data,
+            ..Account::default()
+        };
+        let mut proposal = Proposal {
+            status: 0,
+            id: 7,
+            kind: 3,
+            value: [0; 32],
+            eta: 100,
+            ack_expiry: 0,
+            epoch: 2,
+        };
+        let snapshot = hashv(&[
+            b"gf-solend-admin-state-v2",
+            &market.data[162..170],
+            &market.data[170..178],
+            &market.data[218..250],
+            &market.data[250..282],
+        ]);
+        proposal.value[8..32].copy_from_slice(&snapshot.to_bytes()[..24]);
+        let set_cap = |proposal: &mut Proposal, cap: u64| {
+            proposal.value[..8].copy_from_slice(&cap.to_le_bytes())
+        };
+        let authorization_for = |exact: Option<&ConfigApproval>,
+                                 envelope: Option<&CapEnvelope>,
+                                 floor: Option<u64>,
+                                 proposal: &Proposal,
+                                 now: u64,
+                                 quarantine: u64,
+                                 target_kind: u8,
+                                 target_program: Pubkey,
+                                 market: Option<&Account>| {
+            super::authorization_for(
+                exact,
+                envelope,
+                floor,
+                proposal,
+                now,
+                quarantine,
+                target_kind,
+                true,
+                3,
+                guard,
+                target_program,
+                state,
+                market,
+            )
+        };
+        set_cap(&mut proposal, 7);
+        assert!(matches!(
+            authorization_for(
+                None,
+                None,
+                Some(5),
+                &proposal,
+                100,
+                0,
+                1,
+                target,
+                Some(&market)
+            ),
+            Some(Authorization::AutoDecrease { .. })
+        ));
+        assert!(authorization_for(
+            None,
+            None,
+            None,
+            &proposal,
+            100,
+            0,
+            1,
+            target,
+            Some(&market)
+        )
+        .is_none());
+        assert!(authorization_for(
+            None,
+            None,
+            Some(8),
+            &proposal,
+            100,
+            0,
+            1,
+            target,
+            Some(&market)
+        )
+        .is_none());
+        assert!(authorization_for(
+            None,
+            None,
+            Some(5),
+            &proposal,
+            100,
+            101,
+            1,
+            target,
+            Some(&market)
+        )
+        .is_none());
+        assert!(authorization_for(
+            None,
+            None,
+            Some(5),
+            &proposal,
+            100,
+            0,
+            0,
+            target,
+            Some(&market)
+        )
+        .is_none());
+        let mut wrong = proposal;
+        wrong.value[8] ^= 1;
+        assert!(authorization_for(
+            None,
+            None,
+            Some(5),
+            &wrong,
+            100,
+            0,
+            1,
+            target,
+            Some(&market)
+        )
+        .is_none());
+        assert!(authorization_for(
+            None,
+            None,
+            Some(5),
+            &proposal,
+            100,
+            0,
+            1,
+            Pubkey::new_unique(),
+            Some(&market)
+        )
+        .is_none());
+        set_cap(&mut proposal, 10);
+        assert!(authorization_for(
+            None,
+            None,
+            Some(5),
+            &proposal,
+            100,
+            0,
+            1,
+            target,
+            Some(&market)
+        )
+        .is_none());
+        let envelope = CapEnvelope {
+            authorization_nonce: 3,
+            created_at_slot: 1,
+            epoch_start: 2,
+            epoch_end: 3,
+            min_cap: 6,
+            max_cap: 12,
+            max_step_bps: 2_000,
+            expires_at_slot: 200,
+            review_seconds: 60,
+            genesis_hash: String::new(),
+            operator_signatures: vec![],
+        };
+        set_cap(&mut proposal, 12);
+        assert!(matches!(
+            authorization_for(
+                None,
+                Some(&envelope),
+                None,
+                &proposal,
+                100,
+                0,
+                1,
+                target,
+                Some(&market)
+            ),
+            Some(Authorization::CapEnvelope(_))
+        ));
+        assert!(super::authorization_for(
+            None,
+            Some(&envelope),
+            None,
+            &proposal,
+            100,
+            0,
+            1,
+            true,
+            4,
+            guard,
+            target,
+            state,
+            Some(&market)
+        )
+        .is_none());
+        set_cap(&mut proposal, 13);
+        assert!(authorization_for(
+            None,
+            Some(&envelope),
+            None,
+            &proposal,
+            100,
+            0,
+            1,
+            target,
+            Some(&market)
+        )
+        .is_none());
+        set_cap(&mut proposal, 12);
+        proposal.epoch = 4;
+        assert!(authorization_for(
+            None,
+            Some(&envelope),
+            None,
+            &proposal,
+            100,
+            0,
+            1,
+            target,
+            Some(&market)
+        )
+        .is_none());
+        proposal.epoch = 2;
+        assert!(authorization_for(
+            None,
+            Some(&envelope),
+            None,
+            &proposal,
+            201,
+            0,
+            1,
+            target,
+            Some(&market)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn auto_decrease_floor_is_state_specific_and_fails_closed_on_bad_entries() {
+        let state = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        assert_eq!(
+            parse_auto_decrease_floors(&format!("{state}=5,{other}=9"), state).unwrap(),
+            Some(5)
+        );
+        assert_eq!(
+            parse_auto_decrease_floors(&format!("{other}=9"), state).unwrap(),
+            None
+        );
+        assert!(parse_auto_decrease_floors(&format!("{state}=5,{state}=9"), state).is_err());
+        assert!(parse_auto_decrease_floors(&format!("{state}=0"), state).is_err());
+        assert!(parse_auto_decrease_floors("invalid", state).is_err());
     }
 
     #[test]
@@ -1759,16 +2369,26 @@ mod tests {
                 1,
                 ConfigApproval {
                     id: 1,
+                    execution_epoch: 1,
+                    authorization_nonce: 0,
                     kind: 3,
                     value_hex: "01".to_owned() + &"00".repeat(31),
                     expires_at_slot: 100,
                     review_seconds: 0,
+                    genesis_hash: String::new(),
+                    operator_signatures: Vec::new(),
                 },
             )]),
+            cap_envelope: None,
             quarantine_until_slot: 0,
         });
         let active = RwLock::new("{\"policy_revision\":2}".to_owned());
         fs::write(&path, "{\"policy_revision\":2}").unwrap();
+        std::fs::set_permissions(
+            &path,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )
+        .unwrap();
         assert!(accepted_approvals(path.to_str().unwrap(), &accepted, &active).is_ok());
         accepted.write().unwrap().raw = "{\"policy_revision\":3}".into();
         fs::write(&path, "{\"policy_revision\":3}").unwrap();

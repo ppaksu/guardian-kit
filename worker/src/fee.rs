@@ -16,12 +16,12 @@ use solana_sdk::{
     hash::Hash,
     instruction::{AccountMeta, Instruction},
     pubkey::Pubkey,
-    signature::{read_keypair_file, Keypair, Signature, Signer},
+    signature::{Keypair, Signature, Signer},
     transaction::Transaction,
 };
 use std::{
     collections::{HashMap, HashSet},
-    fmt, fs,
+    fmt,
     str::FromStr,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -39,6 +39,9 @@ const PROPOSAL_LEN: usize = 77;
 const STATUS_PENDING: u8 = 0;
 const STATUS_CANCELLED: u8 = 1;
 const STATUS_EXECUTED: u8 = 2;
+const RELEASED_CONFIG_TAG: u8 = 0xEF;
+const RELEASED_CONFIG_ERROR: &str =
+    "fee authority was returned; remove or replace this policy adapter";
 const SCAN_INTERVAL: Duration = Duration::from_secs(3);
 const CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const REPLAY_CHECK_INTERVAL: Duration = Duration::from_secs(2);
@@ -61,6 +64,19 @@ pub struct FeeGuardFile {
     pub guardian_keypair: Option<String>,
     #[serde(default)]
     pub approved_changes: Vec<FeeApproval>,
+    #[serde(default)]
+    pub approved_recoveries: Vec<FeeRecoveryApproval>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FeeRecoveryApproval {
+    pub kind: String,
+    pub nonce: u64,
+    pub replacement: String,
+    pub expires_at_slot: u64,
+    #[serde(default)]
+    pub council: Option<[String; 3]>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -136,6 +152,88 @@ fn approvals(entries: &[FeeApproval]) -> Result<HashMap<u64, FeeApproval>, Strin
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+struct RecoveryApproval {
+    replacement: Pubkey,
+    expires_at_slot: u64,
+    council: Option<[Pubkey; 3]>,
+}
+
+type RecoveryApprovalMap = HashMap<(bool, u64), RecoveryApproval>;
+
+fn recovery_is_approved(
+    approvals: &RecoveryApprovalMap,
+    admin_recovery: bool,
+    nonce: u64,
+    replacement: Pubkey,
+    council: [Pubkey; 3],
+    ready_slot: u64,
+) -> bool {
+    approvals
+        .get(&(admin_recovery, nonce))
+        .is_some_and(|approved| {
+            approved.replacement == replacement
+                && approved.expires_at_slot >= ready_slot
+                && (admin_recovery || approved.council == Some(council))
+        })
+}
+
+fn recovery_approvals(entries: &[FeeRecoveryApproval]) -> Result<RecoveryApprovalMap, String> {
+    let mut out = HashMap::new();
+    for entry in entries {
+        let admin = match entry.kind.as_str() {
+            "admin" => true,
+            "guardian" => false,
+            _ => return Err("fee recovery approval kind must be admin or guardian".into()),
+        };
+        let replacement = Pubkey::from_str(&entry.replacement).map_err(|e| e.to_string())?;
+        if replacement == Pubkey::default() || entry.expires_at_slot == 0 {
+            return Err("fee recovery approval has invalid replacement or expiry".into());
+        }
+        let council = match (&entry.kind[..], &entry.council) {
+            ("admin", None) => None,
+            ("guardian", Some(keys)) => {
+                let parsed = [
+                    Pubkey::from_str(&keys[0]).map_err(|e| e.to_string())?,
+                    Pubkey::from_str(&keys[1]).map_err(|e| e.to_string())?,
+                    Pubkey::from_str(&keys[2]).map_err(|e| e.to_string())?,
+                ];
+                if parsed
+                    .iter()
+                    .any(|key| *key == Pubkey::default() || *key == replacement)
+                    || parsed[0] == parsed[1]
+                    || parsed[0] == parsed[2]
+                    || parsed[1] == parsed[2]
+                {
+                    return Err(
+                        "fee recovery approval council keys must be distinct and nonzero".into(),
+                    );
+                }
+                Some(parsed)
+            }
+            _ => {
+                return Err(
+                    "guardian recovery requires exact council; admin recovery must omit it".into(),
+                )
+            }
+        };
+        if out
+            .insert(
+                (admin, entry.nonce),
+                RecoveryApproval {
+                    replacement,
+                    expires_at_slot: entry.expires_at_slot,
+                    council,
+                },
+            )
+            .is_some()
+        {
+            return Err("duplicate fee recovery approval".into());
+        }
+    }
+    Ok(out)
+}
+
 pub fn validate_guard_files(files: &[FeeGuardFile]) -> Result<(), String> {
     let mut mints = HashSet::new();
     let mut configs = HashSet::new();
@@ -150,6 +248,7 @@ pub fn validate_guard_files(files: &[FeeGuardFile]) -> Result<(), String> {
             return Err(format!("duplicate fee guard for mint {mint}"));
         }
         approvals(&file.approved_changes)?;
+        recovery_approvals(&file.approved_recoveries)?;
     }
     Ok(())
 }
@@ -190,6 +289,9 @@ struct Config {
     min_id: u64,
     epoch: u64,
     pending_recovery: Option<(u64, u64)>,
+    pending_admin_recovery: bool,
+    pending_replacement: Pubkey,
+    pending_council: [Pubkey; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -210,6 +312,27 @@ struct InspectTiming<'a> {
     started: Instant,
     unix_ns: &'a str,
     origin: &'static str,
+}
+
+fn recovery_veto_instruction(
+    program: Pubkey,
+    config: Pubkey,
+    guardian: Pubkey,
+    nonce: u64,
+    admin_recovery: bool,
+) -> Instruction {
+    Instruction {
+        program_id: program,
+        accounts: vec![
+            AccountMeta::new(config, false),
+            AccountMeta::new_readonly(guardian, true),
+        ],
+        data: [
+            &[if admin_recovery { 10 } else { 7 }][..],
+            &nonce.to_le_bytes(),
+        ]
+        .concat(),
+    }
 }
 
 fn fee_case(
@@ -249,6 +372,18 @@ fn u64_at(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
 }
 
+fn pubkey_from_pending_replacement(data: &[u8]) -> Result<Pubkey, String> {
+    if data[243] == 0 {
+        return Ok(Pubkey::default());
+    }
+    let offset = if data[260..292] == data[35..67] {
+        292
+    } else {
+        260
+    };
+    Pubkey::try_from(&data[offset..offset + 32]).map_err(|e| e.to_string())
+}
+
 fn parse_config(
     account: &Account,
     program: Pubkey,
@@ -256,6 +391,9 @@ fn parse_config(
     mint: Pubkey,
 ) -> Result<Config, String> {
     let data = &account.data;
+    if account.owner == program && data.len() == CONFIG_LEN && data[0] == RELEASED_CONFIG_TAG {
+        return Err(RELEASED_CONFIG_ERROR.into());
+    }
     if account.owner != program || data.len() != CONFIG_LEN || data[0] != CONFIG_TAG {
         return Err("fee config owner or layout invalid".into());
     }
@@ -268,6 +406,13 @@ fn parse_config(
         min_id: u64_at(data, 115),
         epoch: u64_at(data, 123),
         pending_recovery: (data[243] != 0).then(|| (u64_at(data, 244), u64_at(data, 252))),
+        pending_admin_recovery: data[243] != 0 && data[260..292] == data[35..67],
+        pending_replacement: pubkey_from_pending_replacement(data)?,
+        pending_council: [
+            Pubkey::try_from(&data[292..324]).map_err(|e| e.to_string())?,
+            Pubkey::try_from(&data[324..356]).map_err(|e| e.to_string())?,
+            Pubkey::try_from(&data[356..388]).map_err(|e| e.to_string())?,
+        ],
     };
     if config.mint != mint {
         return Err("fee config mint mismatch".into());
@@ -439,6 +584,7 @@ pub struct FeeHandle {
 struct ValidatedFeePolicy {
     raw: String,
     approvals: HashMap<u64, FeeApproval>,
+    recovery_approvals: RecoveryApprovalMap,
 }
 
 fn current_approved_policy(
@@ -458,9 +604,11 @@ fn current_approved_policy(
         return Ok(ValidatedFeePolicy {
             raw: String::new(),
             approvals: HashMap::new(),
+            recovery_approvals: HashMap::new(),
         });
     }
-    let raw = fs::read_to_string(path).map_err(|e| format!("cannot read fee policy: {e}"))?;
+    let raw = crate::local_file::read_private(path)
+        .map_err(|e| format!("cannot read fee policy: {e}"))?;
     if raw != accepted.raw || accepted.raw != *active {
         return Err("fee policy changed before main worker validated its revision".into());
     }
@@ -481,6 +629,7 @@ impl FeeGapRecovery {
 
 #[derive(Default)]
 struct FeeHealth {
+    released: bool,
     last_ok: Option<Instant>,
     last_progress: Option<Instant>,
     last_error: Option<String>,
@@ -512,10 +661,11 @@ impl FeeHandle {
         if Pubkey::find_program_address(&[b"fee-config", mint.as_ref()], &program).0 != config {
             return Err("fee config PDA mismatch".into());
         }
-        let guardian = read_keypair_file(guardian_path).map_err(|e| e.to_string())?;
+        let guardian = crate::local_file::read_keypair(guardian_path)?;
         let policy = Arc::new(RwLock::new(ValidatedFeePolicy {
             raw: policy_raw,
             approvals: approvals(&file.approved_changes)?,
+            recovery_approvals: recovery_approvals(&file.approved_recoveries)?,
         }));
         let restored_action_count = restored_actions.len();
         let (sender, receiver) = mpsc::sync_channel(1024);
@@ -531,7 +681,7 @@ impl FeeHandle {
         thread::spawn(move || {
             let rpc = RpcClient::new_with_timeout_and_commitment(
                 scan_rpc_url,
-                Duration::from_secs(3),
+                Duration::from_secs(5),
                 CommitmentConfig::confirmed(),
             );
             while let Ok(gap_request) = scan_receiver.recv() {
@@ -590,7 +740,7 @@ impl FeeHandle {
             let mut worker = FeeWorker {
                 rpc: RpcClient::new_with_timeout_and_commitment(
                     rpc_url,
-                    Duration::from_secs(3),
+                    Duration::from_secs(5),
                     CommitmentConfig::confirmed(),
                 ),
                 program,
@@ -795,6 +945,9 @@ impl FeeHandle {
     }
 
     pub fn on_event(&self, value: &Value) -> Result<(), String> {
+        if self.is_released() {
+            return Ok(());
+        }
         if value["kind"] != "account" {
             return Ok(());
         }
@@ -805,9 +958,9 @@ impl FeeHandle {
             return Ok(());
         };
         if data.len() >= 488
-            && data.starts_with("e1")
+            && (data.starts_with("e1") || data.starts_with("ef"))
             && value["pubkey_hex"].as_str() == Some(self.config_hex.as_str())
-            && &data[486..488] == "01"
+            && (data.starts_with("ef") || &data[486..488] == "01")
         {
             self.rescan_requested.store(true, Ordering::Release);
             let queued = self.queued_events.fetch_add(1, Ordering::AcqRel) + 1;
@@ -852,12 +1005,14 @@ impl FeeHandle {
 
     pub fn update(&self, file: &FeeGuardFile, raw: &str) -> Result<(), String> {
         let next = approvals(&file.approved_changes)?;
+        let next_recoveries = recovery_approvals(&file.approved_recoveries)?;
         *self
             .policy
             .write()
             .map_err(|_| "fee policy lock is unavailable".to_string())? = ValidatedFeePolicy {
             raw: raw.to_owned(),
             approvals: next,
+            recovery_approvals: next_recoveries,
         };
         self.rescan_requested.store(true, Ordering::Release);
         Ok(())
@@ -892,7 +1047,14 @@ impl FeeHandle {
     }
 
     pub fn gap_recovery_complete(&self) -> bool {
+        if self.is_released() {
+            return true;
+        }
         self.gap_recovery.lock().is_ok_and(|gap| gap.is_none())
+    }
+
+    pub fn is_released(&self) -> bool {
+        self.health.lock().is_ok_and(|health| health.released)
     }
 
     pub fn health_issue(&self) -> Option<String> {
@@ -900,6 +1062,9 @@ impl FeeHandle {
             Ok(health) => health,
             Err(_) => return Some("fee guard health state is unavailable".into()),
         };
+        if health.released {
+            return None;
+        }
         if let Some(error) = &health.cancel_replay_error {
             return Some(error.clone());
         }
@@ -1059,7 +1224,7 @@ impl FeeConfirmationPoller {
                 let _exit_signal = PollerExitSignal(Arc::clone(&thread_exited));
                 let rpc = RpcClient::new_with_timeout_and_commitment(
                     rpc_url,
-                    Duration::from_secs(3),
+                    Duration::from_secs(5),
                     CommitmentConfig::confirmed(),
                 );
                 loop {
@@ -1425,11 +1590,47 @@ fn refresh_fee_health(
 fn run_scan_result(
     worker: &mut FeeWorker,
     health: &Mutex<FeeHealth>,
-    keys: Result<(Vec<Pubkey>, Option<(u64, u64)>), String>,
+    keys: Result<(Vec<Pubkey>, Option<(u64, u64, bool, Pubkey, [Pubkey; 3])>), String>,
 ) -> bool {
+    if keys
+        .as_ref()
+        .is_err_and(|error| error == RELEASED_CONFIG_ERROR)
+    {
+        match fee_release_finalized(worker) {
+            Ok(true) => {
+                if let Ok(mut state) = health.lock() {
+                    if !state.released {
+                        println!(
+                            "{}",
+                            json!({"kind":"fee_guard_released", "config":worker.config.to_string(), "mint":worker.mint.to_string(), "observed_unix_ns":crate::unix_ns()})
+                        );
+                    }
+                    state.released = true;
+                    state.last_error = None;
+                    state.last_ok = Some(Instant::now());
+                }
+                return true;
+            }
+            Ok(false) => {
+                if let Ok(mut state) = health.lock() {
+                    state.last_error = Some("fee release observed but not finalized".into());
+                }
+                return false;
+            }
+            Err(error) => {
+                if let Ok(mut state) = health.lock() {
+                    state.last_error = Some(error.clone());
+                }
+                eprintln!("fee release finality check: {}", crate::redact_urls(&error));
+                return false;
+            }
+        }
+    }
     let result = keys.and_then(|(keys, recovery)| {
         let recovery_result = match recovery {
-            Some((nonce, ready_slot)) => worker.veto_recovery(nonce, ready_slot),
+            Some((nonce, ready_slot, admin_recovery, replacement, council)) => {
+                worker.veto_recovery(nonce, ready_slot, admin_recovery, replacement, council)
+            }
             None => {
                 worker.recovery_cleared();
                 Ok(())
@@ -1470,6 +1671,27 @@ fn run_scan_result(
     success
 }
 
+fn fee_release_finalized(worker: &FeeWorker) -> Result<bool, String> {
+    let confirmed = worker
+        .rpc
+        .get_account_with_commitment(&worker.config, CommitmentConfig::confirmed())
+        .map_err(|e| e.to_string())?
+        .value
+        .ok_or("released fee config missing at confirmed commitment")?;
+    let finalized = worker
+        .rpc
+        .get_account_with_commitment(&worker.config, CommitmentConfig::finalized())
+        .map_err(|e| e.to_string())?
+        .value
+        .ok_or("released fee config missing at finalized commitment")?;
+    Ok(confirmed.owner == worker.program
+        && finalized.owner == worker.program
+        && confirmed.data == finalized.data
+        && finalized.data.len() == CONFIG_LEN
+        && finalized.data[0] == RELEASED_CONFIG_TAG
+        && finalized.data[67..99] == worker.mint.to_bytes())
+}
+
 fn read_pending_keys(
     rpc: &RpcClient,
     program: Pubkey,
@@ -1477,7 +1699,14 @@ fn read_pending_keys(
     mint: Pubkey,
     guardian: Pubkey,
     min_context_slot: Option<u64>,
-) -> Result<(Vec<Pubkey>, Option<(u64, u64)>, bool), String> {
+) -> Result<
+    (
+        Vec<Pubkey>,
+        Option<(u64, u64, bool, Pubkey, [Pubkey; 3])>,
+        bool,
+    ),
+    String,
+> {
     let account = rpc.get_account(&config_key).map_err(|e| e.to_string())?;
     let config = parse_config(&account, program, config_key, mint)?;
     if config.guardian != guardian {
@@ -1514,7 +1743,15 @@ fn read_pending_keys(
     };
     Ok((
         accounts.into_iter().map(|(key, _)| key).collect(),
-        config.pending_recovery,
+        config.pending_recovery.map(|(nonce, ready)| {
+            (
+                nonce,
+                ready,
+                config.pending_admin_recovery,
+                config.pending_replacement,
+                config.pending_council,
+            )
+        }),
         bounded_snapshot,
     ))
 }
@@ -1650,7 +1887,13 @@ impl FeeWorker {
             return Err("fee guardian key mismatch".into());
         }
         match current.pending_recovery {
-            Some((nonce, ready_slot)) => self.veto_recovery(nonce, ready_slot),
+            Some((nonce, ready_slot)) => self.veto_recovery(
+                nonce,
+                ready_slot,
+                current.pending_admin_recovery,
+                current.pending_replacement,
+                current.pending_council,
+            ),
             None => {
                 self.recovery_cleared();
                 Ok(())
@@ -1669,7 +1912,33 @@ impl FeeWorker {
         }
     }
 
-    fn veto_recovery(&mut self, nonce: u64, ready_slot: u64) -> Result<(), String> {
+    fn veto_recovery(
+        &mut self,
+        nonce: u64,
+        ready_slot: u64,
+        admin_recovery: bool,
+        replacement: Pubkey,
+        council: [Pubkey; 3],
+    ) -> Result<(), String> {
+        // Never let the worker silently cancel an explicitly approved role
+        // recovery. Approval is bound to kind, nonce, replacement, expiry and
+        // the exact validated policy bytes. Any mismatch fails closed to veto.
+        if current_approved_policy(&self.policy_path, &self.policy, &self.active_policy_raw)
+            .ok()
+            .is_some_and(|policy| {
+                recovery_is_approved(
+                    &policy.recovery_approvals,
+                    admin_recovery,
+                    nonce,
+                    replacement,
+                    council,
+                    ready_slot,
+                )
+            })
+        {
+            self.recovery_veto = None;
+            return Ok(());
+        }
         if self
             .recovery_veto
             .as_ref()
@@ -1692,14 +1961,13 @@ impl FeeWorker {
             .blockhash
             .parse::<Hash>()
             .map_err(|e| format!("invalid fee veto blockhash: {e}"))?;
-        let ix = Instruction {
-            program_id: self.program,
-            accounts: vec![
-                AccountMeta::new(self.config, false),
-                AccountMeta::new_readonly(self.guardian.pubkey(), true),
-            ],
-            data: [&[7][..], &nonce.to_le_bytes()].concat(),
-        };
+        let ix = recovery_veto_instruction(
+            self.program,
+            self.config,
+            self.guardian.pubkey(),
+            nonce,
+            admin_recovery,
+        );
         let tx = Transaction::new_signed_with_payer(
             &[ix],
             Some(&self.guardian.pubkey()),
@@ -1710,7 +1978,7 @@ impl FeeWorker {
         self.recovery_veto = Some((nonce, signature, Instant::now()));
         println!(
             "{}",
-            json!({"kind":"fee_recovery_veto_submitted", "mint":self.mint.to_string(), "nonce":nonce, "signature":signature.to_string()})
+            json!({"kind":"fee_recovery_veto_submitted", "mint":self.mint.to_string(), "nonce":nonce, "signature":signature.to_string(), "recovery_kind": if admin_recovery { "admin" } else { "guardian" }})
         );
         Ok(())
     }
@@ -1864,6 +2132,9 @@ impl FeeWorker {
                             "observed_unix_ns":crate::unix_ns()})
                     );
                 }
+                return Ok(());
+            }
+            if !crate::ack_window_open(snapshot_slot, proposal.eta) {
                 return Ok(());
             }
         } else {
@@ -2243,11 +2514,13 @@ impl FeeWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn emergency_policy_denies_old_fee_approval_even_without_disk_file() {
         let old = ValidatedFeePolicy {
             raw: "old valid policy".to_owned(),
+            recovery_approvals: HashMap::new(),
             approvals: HashMap::from([(
                 1,
                 FeeApproval {
@@ -2333,6 +2606,7 @@ mod tests {
             config_account: String::new(),
             mint: String::new(),
             guardian_keypair: None,
+            approved_recoveries: vec![],
             approved_changes: vec![FeeApproval {
                 id: 1,
                 basis_points: 25,
@@ -2342,6 +2616,85 @@ mod tests {
             }],
         };
         assert!(approvals(&file.approved_changes).is_err());
+    }
+
+    #[test]
+    fn fee_recovery_policy_requires_exact_unique_role_nonce_and_replacement() {
+        let replacement = Pubkey::new_unique();
+        let entry = FeeRecoveryApproval {
+            kind: "admin".into(),
+            nonce: 4,
+            replacement: replacement.to_string(),
+            expires_at_slot: 5000,
+            council: None,
+        };
+        let map = recovery_approvals(std::slice::from_ref(&entry)).unwrap();
+        let approved = map.get(&(true, 4)).unwrap();
+        assert_eq!(approved.replacement, replacement);
+        assert_eq!(approved.expires_at_slot, 5000);
+        assert!(approved.council.is_none());
+        assert!(!map.contains_key(&(false, 4)));
+        assert!(recovery_approvals(&[entry.clone(), entry.clone()]).is_err());
+        let mut wrong = entry.clone();
+        wrong.kind = "other".into();
+        assert!(recovery_approvals(&[wrong]).is_err());
+        let mut expired = entry;
+        expired.expires_at_slot = 0;
+        assert!(recovery_approvals(&[expired]).is_err());
+        let council = [
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        ];
+        let guardian = FeeRecoveryApproval {
+            kind: "guardian".into(),
+            nonce: 5,
+            replacement: replacement.to_string(),
+            expires_at_slot: 5000,
+            council: Some(council.map(|key| key.to_string())),
+        };
+        let approved = recovery_approvals(&[guardian.clone()]).unwrap();
+        assert_eq!(approved.get(&(false, 5)).unwrap().council, Some(council));
+        assert!(recovery_is_approved(
+            &approved,
+            false,
+            5,
+            replacement,
+            council,
+            5000
+        ));
+        let mut different = council;
+        different[2] = Pubkey::new_unique();
+        assert!(!recovery_is_approved(
+            &approved,
+            false,
+            5,
+            replacement,
+            different,
+            5000
+        ));
+        assert!(!recovery_is_approved(
+            &approved,
+            false,
+            5,
+            replacement,
+            council,
+            5001
+        ));
+        assert!(!recovery_is_approved(
+            &approved,
+            true,
+            5,
+            replacement,
+            council,
+            5000
+        ));
+        let mut missing = guardian.clone();
+        missing.council = None;
+        assert!(recovery_approvals(&[missing]).is_err());
+        let mut duplicate = guardian;
+        duplicate.council.as_mut().unwrap()[1] = council[0].to_string();
+        assert!(recovery_approvals(&[duplicate]).is_err());
     }
 
     #[test]
@@ -2883,6 +3236,9 @@ mod tests {
             min_id: 0,
             epoch: 0,
             pending_recovery: None,
+            pending_admin_recovery: false,
+            pending_replacement: Pubkey::default(),
+            pending_council: [Pubkey::default(); 3],
         };
         let pending = Proposal {
             status: STATUS_PENDING,
@@ -2918,6 +3274,7 @@ mod tests {
             mint: mint.to_string(),
             guardian_keypair: None,
             approved_changes: vec![],
+            approved_recoveries: vec![],
         };
         assert!(validate_guard_files(std::slice::from_ref(&file)).is_ok());
         assert!(validate_guard_files(&[file.clone(), file.clone()])
@@ -3167,6 +3524,7 @@ mod tests {
             config_account: String::new(),
             mint: String::new(),
             guardian_keypair: None,
+            approved_recoveries: vec![],
             approved_changes: vec![FeeApproval {
                 id: 7,
                 basis_points: 25,
@@ -3188,6 +3546,11 @@ mod tests {
             crate::unix_ns()
         ));
         fs::write(&path, "revision-one").unwrap();
+        std::fs::set_permissions(
+            &path,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )
+        .unwrap();
         let approval = FeeApproval {
             id: 7,
             basis_points: 25,
@@ -3198,6 +3561,7 @@ mod tests {
         let policy = RwLock::new(ValidatedFeePolicy {
             raw: "revision-one".into(),
             approvals: HashMap::from([(approval.id, approval.clone())]),
+            recovery_approvals: HashMap::new(),
         });
         let active = RwLock::new("revision-one".to_owned());
         let config = Config {
@@ -3206,6 +3570,9 @@ mod tests {
             min_id: 0,
             epoch: 0,
             pending_recovery: None,
+            pending_admin_recovery: false,
+            pending_replacement: Pubkey::default(),
+            pending_council: [Pubkey::default(); 3],
         };
         let proposal = Proposal {
             status: STATUS_PENDING,
@@ -3337,6 +3704,9 @@ mod tests {
             min_id: 0,
             epoch: 0,
             pending_recovery: None,
+            pending_admin_recovery: false,
+            pending_replacement: Pubkey::default(),
+            pending_council: [Pubkey::default(); 3],
         };
         let p = Proposal {
             status: 0,
@@ -3385,5 +3755,19 @@ mod tests {
             decide(p, Config { epoch: 1, ..c }, &a, 10),
             Some(Action::Cancel)
         );
+    }
+
+    #[test]
+    fn recovery_veto_uses_distinct_admin_and_guardian_tags() {
+        let program = Pubkey::new_unique();
+        let config = Pubkey::new_unique();
+        let guardian = Pubkey::new_unique();
+        let ordinary = recovery_veto_instruction(program, config, guardian, 7, false);
+        let admin = recovery_veto_instruction(program, config, guardian, 7, true);
+        assert_eq!(ordinary.data[0], 7);
+        assert_eq!(admin.data[0], 10);
+        assert_eq!(&ordinary.data[1..], &7u64.to_le_bytes());
+        assert_eq!(&admin.data[1..], &7u64.to_le_bytes());
+        assert_eq!(ordinary.accounts, admin.accounts);
     }
 }

@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
@@ -46,7 +46,14 @@ pub fn replace_existing(path: &Path, bytes: &[u8]) -> Result<(), String> {
         if !latest.file_type().is_file() || latest.ino() != metadata.ino() {
             return Err("transaction destination changed while writing".into());
         }
-        fs::rename(&temp, path).map_err(|error| error.to_string())
+        fs::rename(&temp, path).map_err(|error| error.to_string())?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| format!("transaction replaced, but directory sync failed: {error}; verify state before retrying"))
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);

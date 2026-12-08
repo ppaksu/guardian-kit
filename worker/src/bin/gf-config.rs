@@ -6,7 +6,7 @@ use solana_sdk::{
     bpf_loader_upgradeable,
     commitment_config::CommitmentConfig,
     compute_budget::ComputeBudgetInstruction,
-    hash::hashv,
+    hash::{hash, hashv, Hash},
     instruction::{AccountMeta, Instruction},
     pubkey::Pubkey,
     signature::{read_keypair_file, Keypair, Signer},
@@ -24,6 +24,10 @@ use std::{
     time::Duration,
 };
 
+#[path = "../local_file.rs"]
+mod local_file;
+#[path = "../operator_approval.rs"]
+mod operator_approval;
 #[path = "../policy_lock.rs"]
 mod policy_lock;
 
@@ -39,19 +43,33 @@ guk config status [ID]
 guk config state
 guk config propose collateral|oracle|withdraw-cap VALUE
 guk config propose-batch collateral|oracle|withdraw-cap VALUE COUNT  # localnet burst benchmark, 1..6
-guk config allow-next collateral|oracle|withdraw-cap|return VALUE UNTIL_SLOT [REVIEW_SECONDS]
-guk config revoke ID [--policy-only]  # policy-only requires the separate guardian worker to veto
-guk config quarantine-protocol UNTIL_SLOT INCIDENT_ID  # bounded approval hold; worker cancels pending proposals
+guk config approval-request collateral|oracle|withdraw-cap|return VALUE UNTIL_SLOT OUTPUT_JSON [REVIEW_SECONDS]
+guk config approval-review INPUT_JSON  # inspect exact fields before signing
+guk config approval-sign INPUT_JSON OPERATOR_KEYPAIR OUTPUT_JSON  # repeat with independent team keys
+guk config allow-next SIGNED_APPROVAL_JSON  # import quorum-signed operator approval
+guk config envelope-request MIN_CAP MAX_CAP MAX_STEP_BPS USES UNTIL_SLOT OUTPUT_JSON [REVIEW_SECONDS]  # Solend fixture only, max 8 epochs / 3600 slots
+guk config envelope-review INPUT_JSON
+guk config envelope-sign INPUT_JSON OPERATOR_KEYPAIR OUTPUT_JSON
+guk config envelope-import SIGNED_JSON  # replaces no existing envelope
+guk config revoke ID [--policy-only]  # both modes invalidate on-chain; policy-only skips separate guardian Cancel
+guk config quarantine-protocol UNTIL_SLOT INCIDENT_ID  # bounded hold and on-chain invalidation
 guk config quarantine-status
 guk config ack ID UNTIL_SLOT
 guk config veto ID
 guk config execute ID
-guk config return-propose RECIPIENT  # first run `allow-next return RECIPIENT UNTIL_SLOT` if worker is active
+guk config return-propose RECIPIENT  # first obtain and import a signed return approval
 guk config return-ack ID RECIPIENT UNTIL_SLOT
 guk config return-veto ID
 guk config return-execute ID [RECIPIENT_KEYPAIR]  # recipient signs; Solend fixture returns owner and risk authority together
 guk config repin REVIEWED_TARGET_ELF  # admin + guardian reapprove the target code and upgrade authority
 guk config rotate-guardian NEW_GUARDIAN_KEYPAIR  # admin + old + new guardian sign
+guk config rotate-admin NEW_ADMIN_KEYPAIR  # old admin + guardian + new admin sign
+guk config adopt-admin NEW_ADMIN_KEYPAIR  # update local context after finalized rotation
+guk config rotate-council INDEX_1_TO_3 NEW_COUNCIL_KEYPAIR  # admin + guardian + new key sign
+guk config recover-admin-start COUNCIL_A_KEYPAIR COUNCIL_B_KEYPAIR NEW_ADMIN_KEYPAIR DEADLINE_SLOT
+guk config recover-admin-status
+guk config recover-admin-veto NONCE
+guk config recover-admin-finalize NONCE  # then adopt-admin after finality
 guk config recover-start COUNCIL_KEYPAIR_1 COUNCIL_KEYPAIR_2 NEW_GUARDIAN_KEYPAIR DEADLINE_SLOT
 guk config recover-veto NONCE
 guk config recover-finalize NONCE
@@ -94,11 +112,81 @@ pub(crate) fn write_private_new(path: &Path, bytes: &[u8]) -> Result<(), String>
         .and_then(|_| file.sync_all())
         .map_err(|e| format!("cannot write private file {}: {e}", path.display()))
 }
+pub(crate) fn durable_rename(source: &Path, destination: &Path) -> Result<(), String> {
+    fs::rename(source, destination).map_err(|e| e.to_string())?;
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|e| {
+            format!(
+                "renamed {}, but parent directory sync failed: {e}; verify state before retrying",
+                destination.display()
+            )
+        })
+}
 fn parse_key(raw: &str) -> Result<Pubkey, String> {
     Pubkey::from_str(raw).map_err(|e| e.to_string())
 }
 fn signer(path: &str) -> Result<Keypair, String> {
     read_keypair_file(path).map_err(|e| format!("cannot read {path}: {e}"))
+}
+fn approval_summary(bundle: &operator_approval::Bundle) -> Result<String, String> {
+    let genesis = Hash::from_str(&bundle.approval.genesis_hash).map_err(|e| e.to_string())?;
+    let digest = hash(&bundle.message(&genesis)?);
+    let bytes = hex::decode(&bundle.approval.value_hex).map_err(|e| e.to_string())?;
+    let (kind, value) = match bundle.approval.kind {
+        1 => (
+            "collateral",
+            Pubkey::new_from_array(
+                bytes
+                    .clone()
+                    .try_into()
+                    .map_err(|_| "invalid collateral value")?,
+            )
+            .to_string(),
+        ),
+        2 => (
+            "oracle",
+            Pubkey::new_from_array(
+                bytes
+                    .clone()
+                    .try_into()
+                    .map_err(|_| "invalid oracle value")?,
+            )
+            .to_string(),
+        ),
+        3 => ("withdraw-cap", number(&bytes, 0).to_string()),
+        4 => (
+            "return",
+            Pubkey::new_from_array(
+                bytes
+                    .clone()
+                    .try_into()
+                    .map_err(|_| "invalid return value")?,
+            )
+            .to_string(),
+        ),
+        _ => return Err("invalid approval kind".into()),
+    };
+    let snapshot_note = if bundle.approval.kind == 3 && bytes[8..].iter().any(|byte| *byte != 0) {
+        format!("\nmarket_snapshot_hex={}", hex::encode(&bytes[8..]))
+    } else {
+        String::new()
+    };
+    Ok(format!("cluster_genesis={genesis}\nprogram={}\nconfig_account={}\nstate={}\nproposal_id={}\nexecution_epoch={}\nauthorization_nonce={}\nkind={kind}\nvalue={value}{snapshot_note}\nexpires_at_slot={}\nreview_seconds={}\nrequest_hash={digest}\noperator_signatures={}",
+        bundle.program, bundle.config_account, bundle.state, bundle.approval.id, bundle.approval.execution_epoch, bundle.approval.authorization_nonce,
+        bundle.approval.expires_at_slot, bundle.approval.review_seconds,
+        bundle.approval.operator_signatures.len()))
+}
+fn envelope_summary(bundle: &operator_approval::EnvelopeBundle) -> String {
+    let e = &bundle.envelope;
+    format!("program={}\nconfig={}\nstate={}\ngenesis={}\nauthorization_nonce={}\ncreated_at_slot={}\nepoch_range={}..={}\ncap_range={}..={}\nmax_step_bps={}\nexpires_at_slot={}\nreview_seconds={}\noperator_signatures={}",
+        bundle.program, bundle.config_account, bundle.state, e.genesis_hash,
+        e.authorization_nonce, e.created_at_slot, e.epoch_start, e.epoch_end, e.min_cap, e.max_cap, e.max_step_bps,
+        e.expires_at_slot, e.review_seconds, e.operator_signatures.len())
 }
 fn config_pda(guard: Pubkey, state: Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[b"op-config", state.as_ref()], &guard).0
@@ -131,7 +219,7 @@ fn number(bytes: &[u8], at: usize) -> u64 {
 fn guard_config(rpc: &RpcClient, guard: Pubkey, cfg: Pubkey) -> Result<Vec<u8>, String> {
     let account = rpc.get_account(&cfg).map_err(|e| e.to_string())?;
     if account.owner != guard
-        || account.data.len() != 334
+        || account.data.len() != 350
         || !matches!(account.data[0], 0xC7 | 0xC8)
     {
         return Err("invalid DeFi config guard account".into());
@@ -449,8 +537,8 @@ fn onboard(args: &[String]) -> Result<(), String> {
     let delay: u64 = values[6]
         .parse()
         .map_err(|_| "delay must be a positive slot count")?;
-    if delay == 0 {
-        return Err("positive delay and independent guardian required".into());
+    if delay < 300 {
+        return Err("delay must be >=300 slots".into());
     }
     let recovery = [
         parse_key(&values[8])?,
@@ -458,11 +546,8 @@ fn onboard(args: &[String]) -> Result<(), String> {
         parse_key(&values[10])?,
     ];
     let recovery_delay: u64 = values[11].parse().map_err(|_| "invalid recovery delay")?;
-    if recovery_delay == 0 {
-        return Err("recovery delay must be positive".into());
-    }
-    if recovery_delay < 3_000 {
-        eprintln!("warning: recovery delay below 3000 slots is shorter than a 10-minute window at the current 200ms mainnet target; verify a separate operational veto budget");
+    if recovery_delay < 3000 || recovery_delay < delay {
+        return Err("recovery delay must be >=3000 slots and >= delay".into());
     }
     let roles = [
         admin.pubkey(),
@@ -657,7 +742,7 @@ fn onboard(args: &[String]) -> Result<(), String> {
     // Publish the worker policy first. If a later local-context write fails,
     // the guardian can still act; publishing only the context would leave a
     // delegated admin role with no corresponding worker policy.
-    fs::rename(&policy_tmp, &policy_path).map_err(|e| {
+    durable_rename(&policy_tmp, &policy_path).map_err(|e| {
         format!(
             "authority transferred, but worker policy rename failed: {e}; pending file at {}",
             policy_tmp.display()
@@ -916,6 +1001,59 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
         );
         return Ok(());
     }
+    if args[0] == "allow-next" && args.len() != 2 {
+        return Err("unsigned allow-next is disabled; create a request, collect operator signatures, then import the signed JSON".into());
+    }
+    if args[0] == "approval-review" && args.len() == 2 {
+        let bundle: operator_approval::Bundle =
+            serde_json::from_slice(&fs::read(&args[1]).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        println!("{}", approval_summary(&bundle)?);
+        return Ok(());
+    }
+    if args[0] == "envelope-review" && args.len() == 2 {
+        let bundle: operator_approval::EnvelopeBundle =
+            serde_json::from_slice(&fs::read(&args[1]).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        let genesis = Hash::from_str(&bundle.envelope.genesis_hash).map_err(|e| e.to_string())?;
+        bundle.message(&genesis)?;
+        println!("{}", envelope_summary(&bundle));
+        return Ok(());
+    }
+    if args[0] == "envelope-sign" && args.len() == 4 {
+        let mut bundle: operator_approval::EnvelopeBundle =
+            serde_json::from_slice(&fs::read(&args[1]).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        println!("{}", envelope_summary(&bundle));
+        bundle.sign(&local_file::read_keypair(&args[2])?)?;
+        write_private_new(
+            Path::new(&args[3]),
+            &serde_json::to_vec_pretty(&bundle).map_err(|e| e.to_string())?,
+        )?;
+        println!(
+            "operator_signatures={}\noutput={}",
+            bundle.envelope.operator_signatures.len(),
+            args[3]
+        );
+        return Ok(());
+    }
+    if args[0] == "approval-sign" && args.len() == 4 {
+        let mut bundle: operator_approval::Bundle =
+            serde_json::from_slice(&fs::read(&args[1]).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        println!("{}", approval_summary(&bundle)?);
+        bundle.sign(&local_file::read_keypair(&args[2])?)?;
+        write_private_new(
+            Path::new(&args[3]),
+            &serde_json::to_vec_pretty(&bundle).map_err(|e| e.to_string())?,
+        )?;
+        println!(
+            "operator_signatures={}\noutput={}",
+            bundle.approval.operator_signatures.len(),
+            args[3]
+        );
+        return Ok(());
+    }
     let context: Context = serde_json::from_slice(
         &fs::read(context_path()).map_err(|_| "run `guk config onboard ... --apply` first")?,
     )
@@ -938,6 +1076,158 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
         );
     }
     match args[0].as_str() {
+        "envelope-request" if args.len() == 7 || args.len() == 8 => {
+            if context.target_kind != 1 {
+                return Err("cap envelopes require the Solend fixture adapter".into());
+            }
+            if cfg_data[333] & 2 == 0 {
+                return Err("guard program does not support on-chain envelope invalidation".into());
+            }
+            let min_cap: u64 = args[1].parse().map_err(|_| "invalid min cap")?;
+            let max_cap: u64 = args[2].parse().map_err(|_| "invalid max cap")?;
+            let max_step_bps: u16 = args[3].parse().map_err(|_| "invalid max step bps")?;
+            let uses: u64 = args[4].parse().map_err(|_| "invalid epoch count")?;
+            if !(1..=8).contains(&uses) {
+                return Err("epoch count must be 1..8".into());
+            }
+            let expiry: u64 = args[5].parse().map_err(|_| "invalid expiry slot")?;
+            let review_seconds: u64 = args.get(7).map_or(Ok(60), |value| {
+                value.parse().map_err(|_| "invalid review seconds")
+            })?;
+            let now = rpc
+                .get_slot_with_commitment(CommitmentConfig::confirmed())
+                .map_err(|e| e.to_string())?;
+            if expiry < now.saturating_add(number(&cfg_data, 131))
+                || expiry > now.saturating_add(3_600)
+            {
+                return Err(
+                    "envelope must cover earliest execution and expire within 3600 slots".into(),
+                );
+            }
+            let epoch_start = number(&cfg_data, 155);
+            let bundle = operator_approval::EnvelopeBundle {
+                program: guard.to_string(),
+                config_account: cfg.to_string(),
+                state: state.to_string(),
+                envelope: operator_approval::CapEnvelope {
+                    authorization_nonce: number(&cfg_data, 342),
+                    created_at_slot: now,
+                    epoch_start,
+                    epoch_end: epoch_start.checked_add(uses - 1).ok_or("epoch overflow")?,
+                    min_cap,
+                    max_cap,
+                    max_step_bps,
+                    expires_at_slot: expiry,
+                    review_seconds,
+                    genesis_hash: rpc
+                        .get_genesis_hash()
+                        .map_err(|e| e.to_string())?
+                        .to_string(),
+                    operator_signatures: Vec::new(),
+                },
+            };
+            bundle.message(&rpc.get_genesis_hash().map_err(|e| e.to_string())?)?;
+            write_private_new(
+                Path::new(&args[6]),
+                &serde_json::to_vec_pretty(&bundle).map_err(|e| e.to_string())?,
+            )?;
+            println!(
+                "envelope_request={}\n{}",
+                args[6],
+                envelope_summary(&bundle)
+            );
+            Ok(())
+        }
+        "envelope-import" if args.len() == 2 => {
+            if context.target_kind != 1 {
+                return Err("cap envelopes require the Solend fixture adapter".into());
+            }
+            if cfg_data[333] & 2 == 0 {
+                return Err("guard program does not support on-chain envelope invalidation".into());
+            }
+            let bundle: operator_approval::EnvelopeBundle =
+                serde_json::from_slice(&fs::read(&args[1]).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            if bundle.program != guard.to_string()
+                || bundle.config_account != cfg.to_string()
+                || bundle.state != state.to_string()
+            {
+                return Err("signed envelope targets another guard or state".into());
+            }
+            let council = operator_approval::Council::from_environment()?;
+            let admin = Pubkey::new_from_array(cfg_data[3..35].try_into().unwrap());
+            let guardian = Pubkey::new_from_array(cfg_data[35..67].try_into().unwrap());
+            if council.is_member(admin) || council.is_member(guardian) {
+                return Err("operator keys must be independent of admin and guardian".into());
+            }
+            council
+                .verify_envelope(&bundle, &rpc.get_genesis_hash().map_err(|e| e.to_string())?)?;
+            let now = rpc
+                .get_slot_with_commitment(CommitmentConfig::confirmed())
+                .map_err(|e| e.to_string())?;
+            if bundle.envelope.authorization_nonce != number(&cfg_data, 342) {
+                return Err(
+                    "on-chain authorization nonce changed; signed envelope was revoked".into(),
+                );
+            }
+            if bundle.envelope.epoch_start != number(&cfg_data, 155)
+                || bundle.envelope.created_at_slot > now
+                || bundle.envelope.expires_at_slot < now.saturating_add(number(&cfg_data, 131))
+            {
+                return Err(
+                    "envelope must start at current epoch and cover earliest execution".into(),
+                );
+            }
+            let path = PathBuf::from(&context.policy_path);
+            let _policy_lock = lock_policy(&path)?;
+            let raw = fs::read(&path).map_err(|e| e.to_string())?;
+            let mut policy: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            let entry = policy["config_guards"]
+                .as_array_mut()
+                .ok_or("missing config_guards")?
+                .iter_mut()
+                .find(|item| item["config_account"] == cfg.to_string())
+                .ok_or("guard not in worker policy")?;
+            if entry["quarantine_until_slot"]
+                .as_u64()
+                .is_some_and(|until| until > now)
+            {
+                return Err("DeFi administration is quarantined".into());
+            }
+            if let Some(existing) = entry["signed_cap_envelopes"]
+                .as_array()
+                .and_then(|entries| entries.first())
+            {
+                let existing: operator_approval::CapEnvelope =
+                    serde_json::from_value(existing.clone()).map_err(|e| e.to_string())?;
+                if existing.expires_at_slot >= now && existing.epoch_end >= number(&cfg_data, 155) {
+                    return Err(
+                        "existing cap envelope is active; quarantine it before replacement".into(),
+                    );
+                }
+            }
+            entry["signed_cap_envelopes"] = json!([bundle.envelope]);
+            let revision = policy["policy_revision"]
+                .as_u64()
+                .ok_or("missing policy revision")?
+                .checked_add(1)
+                .ok_or("revision overflow")?;
+            policy["policy_revision"] = json!(revision);
+            let temp = path.with_extension(format!("gf-pending-{}", std::process::id()));
+            write_private_new(
+                &temp,
+                &serde_json::to_vec_pretty(&policy).map_err(|e| e.to_string())?,
+            )?;
+            if fs::read(&path).map_err(|e| e.to_string())? != raw {
+                return Err(format!(
+                    "policy changed concurrently; staged policy at {}",
+                    temp.display()
+                ));
+            }
+            durable_rename(&temp, &path)?;
+            println!("cap_envelope_imported=true\npolicy_revision={revision}");
+            Ok(())
+        }
         "emergency-freeze" if args.len() == 1 => {
             if context.target_kind != 1 {
                 return Err(
@@ -1009,9 +1299,9 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
                 .iter_mut()
                 .find(|item| item["config_account"] == cfg.to_string())
                 .ok_or("guard not in worker policy")?;
-            // Never resurrect an old Ack by merely letting the hold expire.
-            // A fresh exact-value approval is required after incident review.
+            // A stale envelope must not resume after an incident hold expires.
             entry["approved_changes"] = json!([]);
+            entry["signed_cap_envelopes"] = json!([]);
             entry["quarantine_until_slot"] = json!(until);
             entry["quarantine_incident"] = json!(incident);
             let revision = policy["policy_revision"]
@@ -1031,8 +1321,25 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
                     temp.display()
                 ));
             }
-            fs::rename(&temp, &path).map_err(|e| e.to_string())?;
-            println!("quarantine_until_slot={until}\nquarantine_incident={incident}\npolicy_revision={revision}\nonchain_veto=not_sent_worker_required\nwarning=verify pending proposals are cancelled before ETA; existing Ack can race");
+            let guardian = signer(&context.guardian_keypair)
+                .map_err(|e| format!("quarantine not applied; guardian key is required: {e}"))?;
+            send(
+                &rpc,
+                &guardian,
+                Instruction {
+                    program_id: guard,
+                    accounts: vec![
+                        AccountMeta::new(cfg, false),
+                        AccountMeta::new_readonly(guardian.pubkey(), true),
+                    ],
+                    data: [&[18][..], &number(&cfg_data, 342).to_le_bytes()].concat(),
+                },
+            )
+            .map_err(|e| {
+                format!("quarantine not applied; on-chain approval invalidation failed: {e}")
+            })?;
+            durable_rename(&temp, &path)?;
+            println!("quarantine_until_slot={until}\nquarantine_incident={incident}\npolicy_revision={revision}\noperator_envelopes_invalidated_onchain=true\nonchain_veto=id_invalidated\nwarning=existing proposals can remain pending but cannot execute");
             Ok(())
         }
         "quarantine-status" if args.len() == 1 => {
@@ -1091,12 +1398,32 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
                     temp.display()
                 ));
             }
-            fs::rename(&temp, &path).map_err(|e| e.to_string())?;
+            // The admin can invalidate signatures without holding the guardian
+            // key. This also invalidates any already-Acked proposal by epoch.
+            // Do it before publishing the local change: a failed policy write
+            // then leaves the chain in a safe, revoked state.
+            let admin = signer(&context.admin_keypair)?;
+            send(
+                &rpc,
+                &admin,
+                Instruction {
+                    program_id: guard,
+                    accounts: vec![
+                        AccountMeta::new(cfg, false),
+                        AccountMeta::new_readonly(admin.pubkey(), true),
+                    ],
+                    data: [&[18][..], &number(&cfg_data, 342).to_le_bytes()].concat(),
+                },
+            )
+            .map_err(|e| {
+                format!("revoke not applied; on-chain approval invalidation failed: {e}")
+            })?;
+            durable_rename(&temp, &path)?;
             drop(policy_lock);
-            println!("revoked_proposal_id={id}\npolicy_revision={revision}");
+            println!("revoked_proposal_id={id}\npolicy_revision={revision}\noperator_approvals_invalidated_onchain=true\nwarning=on-chain invalidation also revokes other pending signed approvals");
             if policy_only {
-                println!("onchain_veto=not_sent_worker_required");
-                println!("warning=verify the separate guardian worker cancels before ETA");
+                println!("onchain_veto=id_invalidated");
+                println!("warning=proposal may remain pending but cannot execute");
                 return Ok(());
             }
             let proposal_key = proposal_pda(guard, cfg, id);
@@ -1150,7 +1477,7 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
                 _ => Err("policy revoked; unknown proposal status".into()),
             }
         }
-        "allow-next" if args.len() == 4 || args.len() == 5 => {
+        "approval-request" if args.len() == 5 || args.len() == 6 => {
             let (kind, value) = if args[1] == "return" {
                 let recipient = parse_key(&args[2])?;
                 if recipient == Pubkey::default() || recipient == authority_pda(guard, state) {
@@ -1161,7 +1488,7 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
                 checked_operation(&rpc, state, context.target_kind, &args[1], &args[2])?
             };
             let deadline: u64 = args[3].parse().map_err(|_| "invalid deadline slot")?;
-            let review_seconds: u64 = args.get(4).map_or(Ok(60), |value| {
+            let review_seconds: u64 = args.get(5).map_or(Ok(60), |value| {
                 value.parse().map_err(|_| "invalid review seconds")
             })?;
             if review_seconds > 86_400 {
@@ -1170,10 +1497,78 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
             let now = rpc
                 .get_slot_with_commitment(CommitmentConfig::confirmed())
                 .map_err(|e| e.to_string())?;
-            if deadline < now.saturating_add(number(&cfg_data, 131)) {
-                return Err("approval expires before the earliest execution slot".into());
+            if deadline < now.saturating_add(number(&cfg_data, 131))
+                || deadline > now.saturating_add(3_600)
+            {
+                return Err(
+                    "approval expiry must follow the execution delay and be within 3600 slots"
+                        .into(),
+                );
             }
             let id = number(&cfg_data, 139);
+            let bundle = operator_approval::Bundle {
+                program: guard.to_string(),
+                config_account: cfg.to_string(),
+                state: state.to_string(),
+                approval: operator_approval::Approval {
+                    id,
+                    execution_epoch: number(&cfg_data, 155),
+                    authorization_nonce: number(&cfg_data, 342),
+                    kind,
+                    value_hex: hex::encode(value),
+                    expires_at_slot: deadline,
+                    review_seconds,
+                    genesis_hash: rpc
+                        .get_genesis_hash()
+                        .map_err(|e| e.to_string())?
+                        .to_string(),
+                    operator_signatures: Vec::new(),
+                },
+            };
+            write_private_new(
+                Path::new(&args[4]),
+                &serde_json::to_vec_pretty(&bundle).map_err(|e| e.to_string())?,
+            )?;
+            println!("approval_request={}\nproposal_id={id}\nkind={kind}\nvalue_hex={}\noperator_signatures=0", args[4], hex::encode(value));
+            Ok(())
+        }
+        "allow-next" if args.len() == 2 => {
+            let bundle: operator_approval::Bundle =
+                serde_json::from_slice(&fs::read(&args[1]).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            if bundle.program != guard.to_string()
+                || bundle.config_account != cfg.to_string()
+                || bundle.state != state.to_string()
+            {
+                return Err("signed approval targets another guard or state".into());
+            }
+            let genesis = rpc.get_genesis_hash().map_err(|e| e.to_string())?;
+            let council = operator_approval::Council::from_environment()?;
+            let admin = Pubkey::new_from_array(cfg_data[3..35].try_into().unwrap());
+            let guardian = Pubkey::new_from_array(cfg_data[35..67].try_into().unwrap());
+            if council.is_member(admin) || council.is_member(guardian) {
+                return Err(
+                    "operator approval keys must be independent of admin and guardian".into(),
+                );
+            }
+            council.verify(&bundle, &genesis)?;
+            let now = rpc
+                .get_slot_with_commitment(CommitmentConfig::confirmed())
+                .map_err(|e| e.to_string())?;
+            if bundle.approval.id != number(&cfg_data, 139) {
+                return Err("signed approval proposal ID is not the next ID".into());
+            }
+            if bundle.approval.execution_epoch != number(&cfg_data, 155) {
+                return Err("signed approval belongs to an old guard execution epoch".into());
+            }
+            if bundle.approval.authorization_nonce != number(&cfg_data, 342) {
+                return Err(
+                    "on-chain authorization nonce changed; signed approval was revoked".into(),
+                );
+            }
+            if bundle.approval.expires_at_slot < now.saturating_add(number(&cfg_data, 131)) {
+                return Err("signed approval expires before the earliest execution slot".into());
+            }
             let path = PathBuf::from(&context.policy_path);
             let _policy_lock = lock_policy(&path)?;
             let raw = fs::read(&path).map_err(|e| e.to_string())?;
@@ -1196,10 +1591,10 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
             let changes = entry["approved_changes"]
                 .as_array_mut()
                 .ok_or("invalid approved_changes")?;
-            if changes.iter().any(|item| item["id"] == id) {
+            if changes.iter().any(|item| item["id"] == bundle.approval.id) {
                 return Err("proposal ID already allowed".into());
             }
-            changes.push(json!({"id":id,"kind":kind,"value_hex":hex::encode(value),"expires_at_slot":deadline,"review_seconds":review_seconds}));
+            changes.push(serde_json::to_value(&bundle.approval).map_err(|e| e.to_string())?);
             let revision = policy["policy_revision"]
                 .as_u64()
                 .unwrap_or(0)
@@ -1217,10 +1612,11 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
                     temp.display()
                 ));
             }
-            fs::rename(&temp, &path).map_err(|e| e.to_string())?;
+            durable_rename(&temp, &path)?;
             println!(
-                "allowed_proposal_id={id}\nkind={kind}\nvalue_hex={}\nreview_seconds={review_seconds}\npolicy_revision={revision}",
-                hex::encode(value)
+                "allowed_proposal_id={}\nkind={}\nvalue_hex={}\noperator_signatures={}\npolicy_revision={revision}",
+                bundle.approval.id, bundle.approval.kind, bundle.approval.value_hex,
+                bundle.approval.operator_signatures.len()
             );
             Ok(())
         }
@@ -1268,12 +1664,18 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "status" if args.len() <= 2 => {
-            println!("guard={guard}\nstate={state}\nreleased={}\nadmin={}\nguardian={}\ndelay_slots={}\nnext_id={}\nexecution_epoch={}\nrecovery_delay_slots={}\nnext_recovery_nonce={}\npending_recovery={}\npending_guardian={}\npending_ready_slot={}",
+            println!("guard={guard}\nstate={state}\nreleased={}\nadmin={}\nguardian={}\nrecovery_1={}\nrecovery_2={}\nrecovery_3={}\ndelay_slots={}\nnext_id={}\nexecution_epoch={}\nrecovery_delay_slots={}\nnext_recovery_nonce={}\npending_recovery={}\npending_guardian={}\npending_ready_slot={}",
                 cfg_data[0] == 0xC8,
                 Pubkey::new_from_array(cfg_data[3..35].try_into().unwrap()),
-                Pubkey::new_from_array(cfg_data[35..67].try_into().unwrap()), number(&cfg_data, 131), number(&cfg_data, 139), number(&cfg_data, 155),
+                Pubkey::new_from_array(cfg_data[35..67].try_into().unwrap()),
+                Pubkey::new_from_array(cfg_data[163..195].try_into().unwrap()),
+                Pubkey::new_from_array(cfg_data[195..227].try_into().unwrap()),
+                Pubkey::new_from_array(cfg_data[227..259].try_into().unwrap()),
+                number(&cfg_data, 131), number(&cfg_data, 139), number(&cfg_data, 155),
                 number(&cfg_data, 259), number(&cfg_data, 267), cfg_data[323] == 1,
                 Pubkey::new_from_array(cfg_data[275..307].try_into().unwrap()), number(&cfg_data, 307));
+            println!("authorization_nonce={}", number(&cfg_data, 342));
+            println!("min_executable_id={}", number(&cfg_data, 147));
             if args.len() == 2 {
                 let id: u64 = args[1].parse().map_err(|_| "invalid proposal ID")?;
                 let account = rpc
@@ -1282,8 +1684,8 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
                 if account.owner != guard || account.data.len() != 100 || account.data[0] != 0xD7 {
                     return Err("invalid proposal".into());
                 }
-                println!("proposal_id={id}\nstatus={}\nkind={}\nvalue={}\neta_slot={}\nack_expiry_slot={}",
-                    account.data[2], account.data[43], hex::encode(&account.data[44..76]), number(&account.data, 76), number(&account.data, 84));
+                println!("proposal_id={id}\nstatus={}\nkind={}\nvalue={}\neta_slot={}\nack_expiry_slot={}\nproposal_epoch={}",
+                    account.data[2], account.data[43], hex::encode(&account.data[44..76]), number(&account.data, 76), number(&account.data, 84), number(&account.data, 92));
             }
             Ok(())
         }
@@ -1496,7 +1898,7 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
                 AccountMeta::new_readonly(target, false),
                 AccountMeta::new_readonly(recipient, true),
             ];
-            if cfg_data[333] == 1 {
+            if cfg_data[333] & 1 == 1 {
                 accounts.push(AccountMeta::new_readonly(programdata_pda(target), false));
                 accounts.push(AccountMeta::new_readonly(target_pin_pda(guard, cfg), false));
             }
@@ -1673,6 +2075,231 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
             println!("signature={signature}\nrun `guk config recover-adopt NEW_GUARDIAN_KEYPAIR` and restart worker");
             Ok(())
         }
+        "rotate-admin" if args.len() == 2 => {
+            let outgoing = signer(&context.admin_keypair)?;
+            let guardian = signer(&context.guardian_keypair)?;
+            let incoming = signer(&args[1])?;
+            let now = rpc.get_slot().map_err(|e| e.to_string())?;
+            let deadline = now
+                .checked_add(number(&cfg_data, 259).min(600))
+                .ok_or("deadline overflow")?;
+            let mut data = vec![13];
+            data.extend_from_slice(incoming.pubkey().as_ref());
+            data.extend_from_slice(&number(&cfg_data, 155).to_le_bytes());
+            data.extend_from_slice(&deadline.to_le_bytes());
+            let instruction = Instruction {
+                program_id: guard,
+                accounts: vec![
+                    AccountMeta::new(cfg, false),
+                    AccountMeta::new_readonly(outgoing.pubkey(), true),
+                    AccountMeta::new_readonly(guardian.pubkey(), true),
+                    AccountMeta::new_readonly(incoming.pubkey(), true),
+                ],
+                data,
+            };
+            let blockhash = rpc.get_latest_blockhash().map_err(|e| e.to_string())?;
+            let tx = Transaction::new_signed_with_payer(
+                &[instruction],
+                Some(&outgoing.pubkey()),
+                &[&outgoing, &guardian, &incoming],
+                blockhash,
+            );
+            let signature = rpc
+                .send_and_confirm_transaction(&tx)
+                .map_err(|e| e.to_string())?;
+            println!("signature={signature}\nrun `guk config adopt-admin NEW_ADMIN_KEYPAIR` after finality");
+            Ok(())
+        }
+        "adopt-admin" if args.len() == 2 => {
+            let new_path = fs::canonicalize(&args[1]).map_err(|e| e.to_string())?;
+            let incoming = signer(&new_path.to_string_lossy())?;
+            let finalized_rpc =
+                RpcClient::new_with_commitment(&context.rpc, CommitmentConfig::finalized());
+            let finalized_config = guard_config(&finalized_rpc, guard, cfg)?;
+            if finalized_config[3..35] != incoming.pubkey().to_bytes() || finalized_config[323] == 1
+            {
+                return Err(
+                    "new admin must match finalized on-chain admin, with no pending recovery"
+                        .into(),
+                );
+            }
+            let mut next = context.clone();
+            next.admin_keypair = new_path.to_string_lossy().into_owned();
+            let path = context_path();
+            let pending = path.with_extension(format!("gf-admin-pending-{}", std::process::id()));
+            write_private_new(
+                &pending,
+                &serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?,
+            )?;
+            durable_rename(&pending, &path)?;
+            println!("admin={}\ncontext_updated=true", incoming.pubkey());
+            Ok(())
+        }
+        "rotate-council" if args.len() == 3 => {
+            let index: usize = args[1]
+                .parse()
+                .map_err(|_| "council index must be 1, 2 or 3")?;
+            if !(1..=3).contains(&index) {
+                return Err("council index must be 1, 2 or 3".into());
+            }
+            let admin = signer(&context.admin_keypair)?;
+            let guardian = signer(&context.guardian_keypair)?;
+            let incoming = signer(&args[2])?;
+            let mut recovery = [
+                Pubkey::new_from_array(cfg_data[163..195].try_into().unwrap()),
+                Pubkey::new_from_array(cfg_data[195..227].try_into().unwrap()),
+                Pubkey::new_from_array(cfg_data[227..259].try_into().unwrap()),
+            ];
+            if recovery[index - 1] == incoming.pubkey() {
+                return Err("council key unchanged".into());
+            }
+            recovery[index - 1] = incoming.pubkey();
+            let now = rpc.get_slot().map_err(|e| e.to_string())?;
+            let deadline = now
+                .checked_add(number(&cfg_data, 259).min(600))
+                .ok_or("deadline overflow")?;
+            let mut data = vec![14];
+            for key in recovery {
+                data.extend_from_slice(key.as_ref());
+            }
+            data.extend_from_slice(&number(&cfg_data, 155).to_le_bytes());
+            data.extend_from_slice(&deadline.to_le_bytes());
+            let instruction = Instruction {
+                program_id: guard,
+                accounts: vec![
+                    AccountMeta::new(cfg, false),
+                    AccountMeta::new_readonly(admin.pubkey(), true),
+                    AccountMeta::new_readonly(guardian.pubkey(), true),
+                    AccountMeta::new_readonly(incoming.pubkey(), true),
+                ],
+                data,
+            };
+            let blockhash = rpc.get_latest_blockhash().map_err(|e| e.to_string())?;
+            let tx = Transaction::new_signed_with_payer(
+                &[instruction],
+                Some(&admin.pubkey()),
+                &[&admin, &guardian, &incoming],
+                blockhash,
+            );
+            let signature = rpc
+                .send_and_confirm_transaction(&tx)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "signature={signature}\nnew_council_key={}",
+                incoming.pubkey()
+            );
+            Ok(())
+        }
+        "recover-admin-start" if args.len() == 5 => {
+            let guardian = signer(&context.guardian_keypair)?;
+            let council_a = signer(&args[1])?;
+            let council_b = signer(&args[2])?;
+            let incoming = signer(&args[3])?;
+            let deadline: u64 = args[4].parse().map_err(|_| "invalid deadline slot")?;
+            let nonce = number(&cfg_data, 267);
+            let mut data = vec![15];
+            data.extend_from_slice(incoming.pubkey().as_ref());
+            data.extend_from_slice(&nonce.to_le_bytes());
+            data.extend_from_slice(&deadline.to_le_bytes());
+            data.extend_from_slice(&number(&cfg_data, 155).to_le_bytes());
+            let plan = Pubkey::find_program_address(&[b"admin-recovery", cfg.as_ref()], &guard).0;
+            let instruction = Instruction {
+                program_id: guard,
+                accounts: vec![
+                    AccountMeta::new(cfg, false),
+                    AccountMeta::new(plan, false),
+                    AccountMeta::new(guardian.pubkey(), true),
+                    AccountMeta::new_readonly(council_a.pubkey(), true),
+                    AccountMeta::new_readonly(council_b.pubkey(), true),
+                    AccountMeta::new_readonly(incoming.pubkey(), true),
+                    AccountMeta::new_readonly(system_program::id(), false),
+                ],
+                data,
+            };
+            let blockhash = rpc.get_latest_blockhash().map_err(|e| e.to_string())?;
+            let tx = Transaction::new_signed_with_payer(
+                &[instruction],
+                Some(&guardian.pubkey()),
+                &[&guardian, &council_a, &council_b, &incoming],
+                blockhash,
+            );
+            let signature = rpc
+                .send_and_confirm_transaction(&tx)
+                .map_err(|e| e.to_string())?;
+            println!("signature={signature}\nadmin_recovery_nonce={nonce}");
+            Ok(())
+        }
+        "recover-admin-status" if args.len() == 1 => {
+            let plan = Pubkey::find_program_address(&[b"admin-recovery", cfg.as_ref()], &guard).0;
+            let account = rpc.get_account(&plan).map_err(|e| e.to_string())?;
+            if account.owner != guard
+                || account.data.len() != 91
+                || account.data[0] != 0xD9
+                || account.data[3..35] != cfg.to_bytes()
+            {
+                return Err("invalid admin recovery plan".into());
+            }
+            let slot = rpc
+                .get_slot_with_commitment(CommitmentConfig::confirmed())
+                .map_err(|e| e.to_string())?;
+            let expires = number(&cfg_data, 334);
+            println!("status={}\nreplacement={}\nnonce={}\nready_slot={}\nexpires_slot={}\nactive={}\nepoch={}",
+                account.data[2], Pubkey::new_from_array(account.data[35..67].try_into().unwrap()),
+                number(&account.data, 67), number(&account.data, 75), expires,
+                account.data[2] == 0 && expires != 0 && slot <= expires,
+                number(&account.data, 83));
+            Ok(())
+        }
+        "recover-admin-veto" if args.len() == 2 => {
+            let guardian = signer(&context.guardian_keypair)?;
+            let nonce: u64 = args[1].parse().map_err(|_| "invalid nonce")?;
+            let plan = Pubkey::find_program_address(&[b"admin-recovery", cfg.as_ref()], &guard).0;
+            let instruction = Instruction {
+                program_id: guard,
+                accounts: vec![
+                    AccountMeta::new(cfg, false),
+                    AccountMeta::new(plan, false),
+                    AccountMeta::new_readonly(guardian.pubkey(), true),
+                ],
+                data: [&[16][..], &nonce.to_le_bytes()].concat(),
+            };
+            let blockhash = rpc.get_latest_blockhash().map_err(|e| e.to_string())?;
+            let tx = Transaction::new_signed_with_payer(
+                &[instruction],
+                Some(&guardian.pubkey()),
+                &[&guardian],
+                blockhash,
+            );
+            let signature = rpc
+                .send_and_confirm_transaction(&tx)
+                .map_err(|e| e.to_string())?;
+            println!("signature={signature}");
+            Ok(())
+        }
+        "recover-admin-finalize" if args.len() == 2 => {
+            let guardian = signer(&context.guardian_keypair)?;
+            let nonce: u64 = args[1].parse().map_err(|_| "invalid nonce")?;
+            let plan = Pubkey::find_program_address(&[b"admin-recovery", cfg.as_ref()], &guard).0;
+            let instruction = Instruction {
+                program_id: guard,
+                accounts: vec![AccountMeta::new(cfg, false), AccountMeta::new(plan, false)],
+                data: [&[17][..], &nonce.to_le_bytes()].concat(),
+            };
+            let blockhash = rpc.get_latest_blockhash().map_err(|e| e.to_string())?;
+            let tx = Transaction::new_signed_with_payer(
+                &[instruction],
+                Some(&guardian.pubkey()),
+                &[&guardian],
+                blockhash,
+            );
+            let confirmed_rpc =
+                RpcClient::new_with_commitment(&context.rpc, CommitmentConfig::confirmed());
+            let signature = confirmed_rpc
+                .send_and_confirm_transaction(&tx)
+                .map_err(|e| e.to_string())?;
+            println!("signature={signature}\nrun `guk config adopt-admin NEW_ADMIN_KEYPAIR` after finality");
+            Ok(())
+        }
         "recover-start" if args.len() == 5 => {
             let council_a = signer(&args[1])?;
             let council_b = signer(&args[2])?;
@@ -1796,8 +2423,8 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
             if fs::read(&path).map_err(|e| e.to_string())? != raw {
                 return Err("worker policy changed during guardian adoption".into());
             }
-            fs::rename(&pending_policy, &path).map_err(|e| e.to_string())?;
-            fs::rename(&pending_context, &context_path).map_err(|e| e.to_string())?;
+            durable_rename(&pending_policy, &path)?;
+            durable_rename(&pending_context, &context_path)?;
             println!(
                 "guardian={}\npolicy_revision={}\nworker_restart_required=true",
                 replacement.pubkey(),
@@ -1819,6 +2446,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsigned_allow_next_is_disabled_even_without_context() {
+        let args = ["allow-next", "withdraw-cap", "999", "999999"].map(str::to_owned);
+        assert!(run_args(&args)
+            .unwrap_err()
+            .contains("unsigned allow-next is disabled"));
+    }
 
     #[test]
     fn solend_owner_transfer_requires_explicit_local_fixture_mode() {

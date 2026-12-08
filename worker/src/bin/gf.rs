@@ -34,6 +34,9 @@ const HELP: &str = "Guardian Kit commands:
   guk config ...           DeFi collateral, oracle, withdrawal-cap guard (see `guk config help`)
   guk policy revoke-upgrade POLICY_FILE ID
   guk policy revoke-fee POLICY_FILE MINT ID
+  guk policy approve-fee-recovery POLICY_FILE MINT admin NONCE NEW_ADMIN EXPIRES_SLOT
+  guk policy approve-fee-recovery POLICY_FILE MINT guardian NONCE NEW_GUARDIAN EXPIRES_SLOT COUNCIL_1 COUNCIL_2 COUNCIL_3
+  guk policy revoke-fee-recovery POLICY_FILE MINT admin|guardian NONCE
   guk setup RPC_URL TIMELOCK TARGET [--payer KEYPAIR] [--proposer KEYPAIR]
            [--guardian KEYPAIR] [--upgrade-authority KEYPAIR]
   guk check                 Check that the timelock cannot be upgraded
@@ -92,6 +95,11 @@ fn config_path() -> PathBuf {
 }
 
 fn policy_revoke(args: &[String]) -> Result<(), String> {
+    if args.first().is_some_and(|command| {
+        command == "approve-fee-recovery" || command == "revoke-fee-recovery"
+    }) {
+        return policy_fee_recovery(args);
+    }
     if args.len() != 3 && args.len() != 4 {
         return Err(HELP.into());
     }
@@ -163,10 +171,139 @@ fn policy_revoke(args: &[String]) -> Result<(), String> {
             temp.display()
         ));
     }
-    fs::rename(&temp, &path).map_err(|e| e.to_string())?;
+    gf_config::durable_rename(&temp, &path)?;
     println!("revoked_proposal_id={id}\npolicy_revision={revision}");
     println!("onchain_veto=not_sent_worker_required");
     println!("warning=verify guardian worker Cancel before ETA");
+    Ok(())
+}
+
+fn policy_fee_recovery(args: &[String]) -> Result<(), String> {
+    let approve = args
+        .first()
+        .is_some_and(|item| item == "approve-fee-recovery");
+    if (approve && !matches!(args.len(), 7 | 10)) || (!approve && args.len() != 5) {
+        return Err(HELP.into());
+    }
+    let path = fs::canonicalize(&args[1]).map_err(|e| e.to_string())?;
+    let mint = Pubkey::from_str(&args[2]).map_err(|e| e.to_string())?;
+    let kind = args[3].as_str();
+    if kind != "admin" && kind != "guardian" {
+        return Err("recovery kind must be admin or guardian".into());
+    }
+    if approve && ((kind == "admin" && args.len() != 7) || (kind == "guardian" && args.len() != 10))
+    {
+        return Err(
+            "admin recovery omits council; guardian recovery requires three council keys".into(),
+        );
+    }
+    let nonce: u64 = args[4].parse().map_err(|_| "invalid recovery nonce")?;
+    let replacement = if approve {
+        let key = Pubkey::from_str(&args[5]).map_err(|e| e.to_string())?;
+        if key == Pubkey::default() {
+            return Err("zero replacement key".into());
+        }
+        Some(key)
+    } else {
+        None
+    };
+    let expiry = if approve {
+        let slot: u64 = args[6].parse().map_err(|_| "invalid expiry slot")?;
+        if slot == 0 {
+            return Err("zero expiry slot".into());
+        }
+        Some(slot)
+    } else {
+        None
+    };
+    let council = if approve && kind == "guardian" {
+        let keys = [
+            Pubkey::from_str(&args[7]).map_err(|e| e.to_string())?,
+            Pubkey::from_str(&args[8]).map_err(|e| e.to_string())?,
+            Pubkey::from_str(&args[9]).map_err(|e| e.to_string())?,
+        ];
+        if keys
+            .iter()
+            .any(|key| *key == Pubkey::default() || Some(*key) == replacement)
+            || keys[0] == keys[1]
+            || keys[0] == keys[2]
+            || keys[1] == keys[2]
+        {
+            return Err(
+                "council keys must be distinct, nonzero and different from guardian".into(),
+            );
+        }
+        Some(keys.map(|key| key.to_string()))
+    } else {
+        None
+    };
+    let _lock = gf_config::lock_policy_wait(&path)?;
+    let raw = fs::read(&path).map_err(|e| e.to_string())?;
+    let mut policy: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let mint_text = mint.to_string();
+    let single = policy
+        .get("fee_guard")
+        .is_some_and(|item| !item.is_null() && item["mint"] == mint_text);
+    let many = policy["fee_guards"].as_array().map_or(0, |items| {
+        items
+            .iter()
+            .filter(|item| item["mint"] == mint_text)
+            .count()
+    });
+    if usize::from(single) + many != 1 {
+        return Err("fee mint must match exactly one configured guard".into());
+    }
+    let entry = if single {
+        &mut policy["fee_guard"]
+    } else {
+        policy["fee_guards"]
+            .as_array_mut()
+            .ok_or("invalid fee_guards")?
+            .iter_mut()
+            .find(|item| item["mint"] == mint_text)
+            .ok_or("fee mint not found")?
+    };
+    if entry.get("approved_recoveries").is_none() {
+        entry["approved_recoveries"] = serde_json::json!([]);
+    }
+    let approvals = entry["approved_recoveries"]
+        .as_array_mut()
+        .ok_or("invalid approved_recoveries")?;
+    let before = approvals.len();
+    approvals.retain(|item| item["kind"] != kind || item["nonce"] != nonce);
+    if approve {
+        approvals.push(serde_json::json!({
+            "kind": kind, "nonce": nonce, "replacement": replacement.unwrap().to_string(),
+            "expires_at_slot": expiry.unwrap(), "council": council
+        }));
+    } else if approvals.len() == before {
+        return Err("recovery approval not present in policy".into());
+    }
+    let revision = policy["policy_revision"]
+        .as_u64()
+        .ok_or("invalid policy_revision")?
+        .checked_add(1)
+        .ok_or("policy revision overflow")?;
+    policy["policy_revision"] = serde_json::json!(revision);
+    let temp = path.with_extension(format!("gf-pending-{}", std::process::id()));
+    gf_config::write_private_new(
+        &temp,
+        &serde_json::to_vec_pretty(&policy).map_err(|e| e.to_string())?,
+    )?;
+    if fs::read(&path).map_err(|e| e.to_string())? != raw {
+        return Err(format!(
+            "policy changed concurrently; staged policy at {}",
+            temp.display()
+        ));
+    }
+    gf_config::durable_rename(&temp, &path)?;
+    println!(
+        "recovery_approval={}\nkind={}\nnonce={}\npolicy_revision={}",
+        if approve { "added" } else { "removed" },
+        kind,
+        nonce,
+        revision
+    );
     Ok(())
 }
 
@@ -200,11 +337,10 @@ fn onboard_plan(context: &Context, args: &[String]) -> Result<(OnboardPlan, bool
     let recovery_delay: u64 = values[2]
         .parse()
         .map_err(|_| "RECOVERY_DELAY_SLOTS must be a positive integer")?;
-    if delay == 0 || recovery_delay == 0 {
-        return Err("both delays must be greater than zero".into());
-    }
-    if recovery_delay < 3_000 {
-        eprintln!("warning: recovery delay below 3000 slots is shorter than a 10-minute window at the current 200ms mainnet target; verify a separate operational veto budget");
+    if delay < 300 || recovery_delay < 3000 || recovery_delay < delay {
+        return Err(
+            "delay must be >=300 slots; recovery delay must be >=3000 slots and >= delay".into(),
+        );
     }
     let guardian = read_keypair_file(key_path(&context.guardian, "guardian")?)
         .map_err(|error| format!("cannot read guardian keypair: {error}"))?
@@ -399,8 +535,10 @@ fn fee_onboard_plan(context: &Context, args: &[String]) -> Result<(FeeOnboardPla
     let recovery_delay: u64 = values[5]
         .parse()
         .map_err(|_| "RECOVERY_DELAY_SLOTS must be a positive integer")?;
-    if delay == 0 || recovery_delay == 0 {
-        return Err("both delays must be greater than zero".into());
+    if delay < 300 || recovery_delay < 3000 || recovery_delay < delay {
+        return Err(
+            "delay must be >=300 slots; recovery delay must be >=3000 slots and >= delay".into(),
+        );
     }
     let recovery = [
         Pubkey::from_str(&values[6]).map_err(|e| format!("invalid RECOVERY_1: {e}"))?,
@@ -611,7 +749,7 @@ fn onboard_fee(context: &Context, args: &[String]) -> Result<(), String> {
     if current_policy != plan.policy_before {
         return Err(format!("worker policy changed during fee init; original was not overwritten. New policy remains at {}", pending_path.display()));
     }
-    fs::rename(&pending_path, &plan.policy_path).map_err(|e| {
+    gf_config::durable_rename(&pending_path, &plan.policy_path).map_err(|e| {
         format!(
             "fee init succeeded but policy replacement failed; new policy remains at {}: {e}",
             pending_path.display()
@@ -921,6 +1059,81 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn fee_recovery_policy_is_exact_and_reversible() {
+        let dir = std::env::temp_dir().join(format!(
+            "gf-recovery-policy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("policy.json");
+        let mint = Pubkey::new_unique().to_string();
+        let other = Pubkey::new_unique().to_string();
+        let replacement = Pubkey::new_unique().to_string();
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "policy_revision": 1,
+                "fee_guards": [
+                    {"mint": mint, "approved_changes": []},
+                    {"mint": other, "approved_changes": []}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let file = path.to_string_lossy().to_string();
+        policy_revoke(&[
+            "approve-fee-recovery".into(),
+            file.clone(),
+            mint.clone(),
+            "admin".into(),
+            "3".into(),
+            replacement.clone(),
+            "7000".into(),
+        ])
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            value["fee_guards"][0]["approved_recoveries"][0]["replacement"],
+            replacement
+        );
+        assert_eq!(
+            value["fee_guards"][1]["approved_recoveries"],
+            serde_json::Value::Null
+        );
+        assert_eq!(value["policy_revision"], 2);
+        policy_revoke(&[
+            "revoke-fee-recovery".into(),
+            file.clone(),
+            mint.clone(),
+            "admin".into(),
+            "3".into(),
+        ])
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(value["fee_guards"][0]["approved_recoveries"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(value["policy_revision"], 3);
+        let before = fs::read(&path).unwrap();
+        assert!(policy_revoke(&[
+            "revoke-fee-recovery".into(),
+            file,
+            mint,
+            "admin".into(),
+            "3".into()
+        ])
+        .is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn context() -> Context {
         Context {
             rpc_url: "http://127.0.0.1:8899".into(),
@@ -970,8 +1183,8 @@ mod tests {
         ];
         let args = vec![
             dir.join("policy.local.json").to_string_lossy().into_owned(),
-            "30".into(),
-            "60".into(),
+            "300".into(),
+            "3000".into(),
             recovery[0].to_string(),
             recovery[1].to_string(),
             recovery[2].to_string(),
@@ -992,7 +1205,7 @@ mod tests {
         );
         assert_eq!(plan.policy["approved_proposals"], serde_json::json!([]));
         assert_eq!(plan.init_args[1], "init");
-        assert_eq!(plan.init_args[8], "30");
+        assert_eq!(plan.init_args[8], "300");
         let mut bad = args.clone();
         bad[5] = bad[4].clone();
         assert!(onboard_plan(&context, &bad)
@@ -1002,7 +1215,7 @@ mod tests {
         bad[1] = "0".into();
         assert!(onboard_plan(&context, &bad)
             .unwrap_err()
-            .contains("greater than zero"));
+            .contains("delay must be >=300 slots"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1054,8 +1267,8 @@ mod tests {
             fee_program.to_string(),
             mint.to_string(),
             admin_path.to_string_lossy().into_owned(),
-            "50".into(),
-            "100".into(),
+            "300".into(),
+            "3000".into(),
             recovery[0].to_string(),
             recovery[1].to_string(),
             recovery[2].to_string(),

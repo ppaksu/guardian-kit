@@ -508,8 +508,11 @@ fn init<'a, 'b>(
     let delay_slots = u64_at(args, 64);
     let recovery = [pk(args, 72), pk(args, 104), pk(args, 136)];
     let recovery_delay_slots = u64_at(args, 168);
-    require(delay_slots > 0, "delay must be > 0")?;
-    require(recovery_delay_slots > 0, "recovery delay must be > 0")?;
+    require(delay_slots >= 300, "delay must be >= 300 slots")?;
+    require(
+        recovery_delay_slots >= 3000 && recovery_delay_slots >= delay_slots,
+        "recovery delay must be >= 3000 slots and >= delay",
+    )?;
     validate_keys(&proposer, &guardian, &recovery)?;
     require(
         payer.is_signer && current_auth.is_signer,

@@ -4,6 +4,8 @@ mod config_guard;
 mod evidence;
 mod fee;
 mod incident;
+mod local_file;
+mod operator_approval;
 mod policy_lock;
 
 use serde::Deserialize;
@@ -22,7 +24,7 @@ use solana_sdk::{
     hash::Hash,
     instruction::{AccountMeta, Instruction},
     pubkey::Pubkey,
-    signature::{read_keypair_file, Keypair, Signature, Signer},
+    signature::{Keypair, Signature, Signer},
     transaction::Transaction,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -50,7 +52,7 @@ const IX_ACK: u8 = 4;
 const IX_VETO_RECOVERY: u8 = 7;
 const RESUBMIT_AFTER: Duration = Duration::from_secs(3);
 const CANCEL_CONFIRMATION_WARN_AFTER: Duration = cancel_replay::WARN_AFTER;
-const RPC_TIMEOUT: Duration = Duration::from_secs(3);
+const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_SLOW_AFTER: Duration = Duration::from_secs(1);
 const ALERT_REPEAT: Duration = Duration::from_secs(30);
 const MIN_FEE_LAMPORTS: u64 = 5_000;
@@ -151,6 +153,7 @@ impl From<&PolicyFile> for PolicyIdentity {
 
 fn parse_approvals(entries: &[PolicyApproval]) -> Result<HashMap<u64, Approval>, String> {
     let mut approved = HashMap::new();
+    let mut approved_epochs = HashMap::new();
     for entry in entries {
         if entry.review_seconds > 86_400 || entry.expires_at_slot == 0 {
             return Err(format!(
@@ -160,6 +163,13 @@ fn parse_approvals(entries: &[PolicyApproval]) -> Result<HashMap<u64, Approval>,
         }
         let bytes = hex::decode(&entry.buffer_hash).map_err(|error| error.to_string())?;
         let hash: [u8; 32] = bytes.try_into().map_err(|_| "hash must be 32 bytes")?;
+        if let Some(previous_id) = approved_epochs.insert(entry.expected_execution_epoch, entry.id)
+        {
+            return Err(format!(
+                "proposals {} and {} approve the same execution epoch {}; remove the old approval before resubmitting",
+                previous_id, entry.id, entry.expected_execution_epoch
+            ));
+        }
         if approved
             .insert(
                 entry.id,
@@ -1236,6 +1246,8 @@ struct Worker {
     active_policy_raw: Arc<RwLock<String>>,
     policy_identity: PolicyIdentity,
     policy_revision: u64,
+    operator_council: Option<operator_approval::Council>,
+    operator_genesis: Option<Hash>,
     policy_reload_error: Option<String>,
     pending_feed: HashMap<Pubkey, PendingFeed>,
     pending_recovery_feed: Option<PendingRecoveryFeed>,
@@ -1342,7 +1354,7 @@ fn decide(
     let allowed = approved.get(&p.id).is_some_and(|a| {
         a.buffer_hash == p.buffer_hash
             && a.expected_execution_epoch == p.expected_execution_epoch
-            && now_slot <= a.expires_at_slot
+            && now_slot.max(p.eta_slot) <= a.expires_at_slot
     });
     if p.id < min_executable_id || p.expected_execution_epoch < execution_epoch || !allowed {
         return Some(Action::Cancel);
@@ -1351,6 +1363,10 @@ fn decide(
         return None;
     }
     Some(Action::Ack)
+}
+
+fn ack_window_open(now_slot: u64, eta_slot: u64) -> bool {
+    now_slot.saturating_add(32) >= eta_slot
 }
 
 fn ack_instruction(
@@ -1513,7 +1529,7 @@ impl Worker {
     }
 
     fn new(path: &str) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let raw = local_file::read_private(path)?;
         let file: PolicyFile = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
         if file.feed_stale_after_secs == 0 {
             return Err("feed_stale_after_secs must be positive".into());
@@ -1522,7 +1538,21 @@ impl Worker {
         let approved = parse_approvals(&file.approved_proposals)?;
         let active_policy_raw = Arc::new(RwLock::new(raw.clone()));
         let fee_policies = file.configured_fee_guards()?;
-        config_guard::validate_guard_files(&file.config_guards)?;
+        let operator_council = (!file.config_guards.is_empty())
+            .then(operator_approval::Council::from_environment)
+            .transpose()?;
+        let operator_genesis = if operator_council.is_some() {
+            Some(
+                RpcClient::new(file.rpc_url.clone())
+                    .get_genesis_hash()
+                    .map_err(|error| format!("cannot verify operator approval cluster: {error}"))?,
+            )
+        } else {
+            None
+        };
+        if let (Some(council), Some(genesis)) = (&operator_council, &operator_genesis) {
+            config_guard::validate_guard_files(&file.config_guards, council, genesis)?;
+        }
         let identity = PolicyIdentity::from(&file);
         let program =
             Pubkey::from_str(&file.timelock_program).map_err(|error| error.to_string())?;
@@ -1628,6 +1658,10 @@ impl Worker {
                         .as_deref()
                         .unwrap_or(&file.guardian_keypair),
                     guard,
+                    operator_council
+                        .as_ref()
+                        .expect("config guard requires operator council"),
+                    operator_genesis.expect("config guard requires genesis hash"),
                     action_replay.for_guard(cancel_replay::GuardId {
                         adapter: "defi_admin",
                         program: Pubkey::from_str(&guard.program).map_err(|e| e.to_string())?,
@@ -1650,8 +1684,7 @@ impl Worker {
             evidence_attempts: HashMap::new(),
             program,
             config,
-            guardian: read_keypair_file(file.guardian_keypair)
-                .map_err(|error| error.to_string())?,
+            guardian: local_file::read_keypair(&file.guardian_keypair)?,
             approved,
             review_started: HashMap::new(),
             submitted: HashMap::new(),
@@ -1694,6 +1727,8 @@ impl Worker {
             active_policy_raw,
             policy_identity: identity,
             policy_revision: file.policy_revision,
+            operator_council,
+            operator_genesis,
             policy_reload_error: None,
             pending_feed: HashMap::new(),
             pending_recovery_feed: None,
@@ -1730,7 +1765,7 @@ impl Worker {
     }
 
     fn maybe_reload_policy(&mut self) {
-        let raw = match std::fs::read_to_string(&self.policy_path) {
+        let raw = match local_file::read_private(&self.policy_path) {
             Ok(raw) => raw,
             Err(error) => {
                 self.enter_policy_emergency(format!("cannot read policy: {error}"));
@@ -1773,7 +1808,11 @@ impl Worker {
                 let file: PolicyFile =
                     serde_json::from_str(&raw).map_err(|error| error.to_string())?;
                 let fee_policies = file.configured_fee_guards()?;
-                config_guard::validate_guard_files(&file.config_guards)?;
+                if let (Some(council), Some(genesis)) = (&self.operator_council, &self.operator_genesis) {
+                    config_guard::validate_guard_files(&file.config_guards, council, genesis)?;
+                } else if !file.config_guards.is_empty() {
+                    return Err("operator council was not configured at worker startup".into());
+                }
                 if PolicyIdentity::from(&file) != self.policy_identity {
                     return Err("worker identity fields changed; restart required".into());
                 }
@@ -1976,6 +2015,15 @@ impl Worker {
             .blockhash
             .parse::<Hash>()
             .map_err(|error| format!("invalid blockhash from RPC: {error}"))?;
+        // Invalid policy must never authorize an Ack. It also must not
+        // irreversibly close every harmless, never-Acked proposal. Only an
+        // Ack that is still live needs an emergency Cancel.
+        if self.policy_reload_error.is_some()
+            && !(p.has_ack(authority_epoch) && now_slot <= p.ack_expiry_slot)
+        {
+            self.review_started.remove(&proposal_key);
+            return Ok(());
+        }
         let empty_approvals = HashMap::new();
         let approvals = if self.policy_reload_error.is_some() {
             &empty_approvals
@@ -2037,6 +2085,11 @@ impl Worker {
                 }
                 return Ok(());
             }
+            // Review starts as soon as the proposal is approved, but the
+            // on-chain Ack is withheld until the short pre-execution window.
+            if !ack_window_open(now_slot, p.eta_slot) {
+                return Ok(());
+            }
         } else {
             self.review_started.remove(&proposal_key);
         }
@@ -2056,7 +2109,7 @@ impl Worker {
             None
         };
         if action == Action::Ack {
-            let current_policy = std::fs::read_to_string(&self.policy_path)
+            let current_policy = local_file::read_private(&self.policy_path)
                 .map_err(|error| format!("cannot re-read policy before Ack: {error}"))?;
             if current_policy != self.policy_raw {
                 return Err("policy changed before Ack submission; deferring".into());
@@ -3704,7 +3757,7 @@ fn main() -> Result<(), String> {
         worker.observe_released_upgrade(&account);
     }
     if worker.upgrade_released
-        && worker.fee_guards.is_empty()
+        && worker.fee_guards.iter().all(fee::FeeHandle::is_released)
         && worker
             .config_guards
             .iter()
@@ -3800,7 +3853,7 @@ fn main() -> Result<(), String> {
     let mut scanner_queue_peak = 0;
     loop {
         if worker.upgrade_released
-            && worker.fee_guards.is_empty()
+            && worker.fee_guards.iter().all(fee::FeeHandle::is_released)
             && worker
                 .config_guards
                 .iter()
@@ -4431,6 +4484,29 @@ mod tests {
         assert!(serde_json::from_str::<PolicyFile>(&with_approval).is_err());
     }
 
+    #[test]
+    fn policy_rejects_two_upgrade_approvals_in_one_epoch() {
+        let entries = [
+            PolicyApproval {
+                id: 1,
+                buffer_hash: "00".repeat(32),
+                expected_execution_epoch: 7,
+                expires_at_slot: 100,
+                review_seconds: 0,
+            },
+            PolicyApproval {
+                id: 2,
+                buffer_hash: "11".repeat(32),
+                expected_execution_epoch: 7,
+                expires_at_slot: 100,
+                review_seconds: 0,
+            },
+        ];
+        assert!(super::parse_approvals(&entries)
+            .unwrap_err()
+            .contains("same execution epoch"));
+    }
+
     fn encode(config: &Pubkey, p: &ProposalView) -> Vec<u8> {
         let mut data = vec![0; PROPOSAL_LEN];
         data[0] = PROPOSAL_TAG;
@@ -4529,6 +4605,25 @@ mod tests {
             decide_test(&view(STATUS_PENDING, bad, bad, 500), &approved, 10, 0, 0),
             Some(Action::Cancel)
         );
+        let too_early_expiry = HashMap::from([(
+            7,
+            Approval {
+                expires_at_slot: 20,
+                ..approved[&7]
+            },
+        )]);
+        assert_eq!(
+            decide_test(
+                &view(STATUS_PENDING, good, [0; 32], 0),
+                &too_early_expiry,
+                10,
+                0,
+                0
+            ),
+            Some(Action::Cancel)
+        );
+        assert!(!super::ack_window_open(10, 100));
+        assert!(super::ack_window_open(68, 100));
         // Approved, not yet acked: ack.
         assert_eq!(
             decide_test(&view(STATUS_PENDING, good, [0; 32], 0), &approved, 0, 0, 0),

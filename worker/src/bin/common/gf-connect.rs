@@ -237,9 +237,7 @@ fn read_chain(context: &Context) -> Result<ChainView, String> {
         .enumerate()
     {
         if finalized.value[index].as_ref().map(|a| (&a.owner, &a.data))
-            != confirmed.value[index]
-                .as_ref()
-                .map(|a| (&a.owner, &a.data))
+            != confirmed.value[index].as_ref().map(|a| (&a.owner, &a.data))
         {
             return Err(format!(
                 "{label} changed between confirmed and finalized; retry after finality"
@@ -362,8 +360,10 @@ fn plan_squads(
     let recovery_delay: u64 = values[2]
         .parse()
         .map_err(|_| "invalid RECOVERY_DELAY_SLOTS")?;
-    if delay == 0 || recovery_delay == 0 {
-        return Err("delays must be positive".into());
+    if delay < 300 || recovery_delay < 3000 || recovery_delay < delay {
+        return Err(
+            "delay must be >=300 slots; recovery delay must be >=3000 slots and >= delay".into(),
+        );
     }
     let recovery = [
         Pubkey::from_str(&values[3]).map_err(|e| e.to_string())?,
@@ -414,9 +414,6 @@ fn plan_squads(
     }
     if state.config_authority != Pubkey::default() {
         eprintln!("warning: this Squads multisig has a separate config authority {}; review its control and ability to change membership/threshold", state.config_authority);
-    }
-    if recovery_delay < 3_000 {
-        eprintln!("warning: recovery delay below 3000 slots leaves a short independent guardian veto window");
     }
     Ok(SquadsPlan {
         view,
@@ -714,8 +711,9 @@ fn verify(context: &Context, values: &[String]) -> Result<(), String> {
         Pubkey::try_from(&cfg[179..211]).map_err(|e| e.to_string())?,
     ];
     let roles = [proposer, guardian, recovery[0], recovery[1], recovery[2]];
-    if delay == 0
-        || recovery_delay == 0
+    if delay < 300
+        || recovery_delay < 3000
+        || recovery_delay < delay
         || roles
             .iter()
             .enumerate()

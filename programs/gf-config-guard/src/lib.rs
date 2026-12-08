@@ -29,13 +29,16 @@ pub const RISK_AUTHORITY_SEED: &[u8] = b"op-risk-authority";
 pub const FREEZE_RECORD_SEED: &[u8] = b"freeze-record";
 pub const PROPOSAL_SEED: &[u8] = b"op-proposal";
 pub const TARGET_PIN_SEED: &[u8] = b"target-pin";
+pub const ADMIN_RECOVERY_SEED: &[u8] = b"admin-recovery";
 pub const CONFIG_TAG: u8 = 0xC7;
 pub const RELEASED_CONFIG_TAG: u8 = 0xC8;
 pub const PROPOSAL_TAG: u8 = 0xD7;
-pub const CONFIG_LEN: usize = 334;
+pub const CONFIG_LEN: usize = 350;
 pub const TARGET_DEMO: u8 = 0;
 pub const TARGET_SOLEND_MARKET: u8 = 1;
 pub const PROPOSAL_LEN: usize = 100;
+pub const ADMIN_RECOVERY_LEN: usize = 91;
+pub const ADMIN_RECOVERY_TAG: u8 = 0xD9;
 pub const PENDING: u8 = 0;
 pub const CANCELLED: u8 = 1;
 pub const EXECUTED: u8 = 2;
@@ -52,6 +55,47 @@ pub const MAX_SOLEND_WINDOW_SLOTS: u64 = 600;
 pub const FREEZE_RECORD_LEN: usize = 67;
 const FREEZE_RECORD_TAG: u8 = 0xF7;
 const TARGET_PIN_TAG: u8 = 0xA7;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdminRecovery {
+    pub bump: u8,
+    pub status: u8,
+    pub config: Pubkey,
+    pub replacement: Pubkey,
+    pub nonce: u64,
+    pub ready_slot: u64,
+    pub epoch: u64,
+}
+
+impl AdminRecovery {
+    pub fn unpack(data: &[u8]) -> Result<Self, ProgramError> {
+        require(
+            data.len() == ADMIN_RECOVERY_LEN && data[0] == ADMIN_RECOVERY_TAG,
+            "bad admin recovery",
+        )?;
+        Ok(Self {
+            bump: data[1],
+            status: data[2],
+            config: key(data, 3),
+            replacement: key(data, 35),
+            nonce: number(data, 67),
+            ready_slot: number(data, 75),
+            epoch: number(data, 83),
+        })
+    }
+    pub fn pack(&self, data: &mut [u8]) -> ProgramResult {
+        require(data.len() == ADMIN_RECOVERY_LEN, "bad admin recovery size")?;
+        data[0] = ADMIN_RECOVERY_TAG;
+        data[1] = self.bump;
+        data[2] = self.status;
+        data[3..35].copy_from_slice(self.config.as_ref());
+        data[35..67].copy_from_slice(self.replacement.as_ref());
+        data[67..75].copy_from_slice(&self.nonce.to_le_bytes());
+        data[75..83].copy_from_slice(&self.ready_slot.to_le_bytes());
+        data[83..91].copy_from_slice(&self.epoch.to_le_bytes());
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TargetPin {
@@ -155,9 +199,18 @@ pub struct Config {
     pub recovery_cooldown_until: u64,
     pub target_kind: u8,
     pub target_pinned: bool,
+    pub admin_recovery_expires_slot: u64,
+    pub authorization_nonce: u64,
 }
 
 impl Config {
+    fn revoke_operator_signatures(&mut self) -> ProgramResult {
+        self.authorization_nonce = self
+            .authorization_nonce
+            .checked_add(1)
+            .ok_or(ProgramError::ArithmeticOverflow)?;
+        Ok(())
+    }
     pub fn unpack(data: &[u8]) -> Result<Self, ProgramError> {
         if data.len() != CONFIG_LEN || data[0] != CONFIG_TAG {
             return Err(ProgramError::InvalidAccountData);
@@ -182,7 +235,9 @@ impl Config {
             pending_active: data[323] == 1,
             recovery_cooldown_until: number(data, 324),
             target_kind: data[332],
-            target_pinned: data[333] == 1,
+            target_pinned: data[333] & 1 == 1,
+            admin_recovery_expires_slot: number(data, 334),
+            authorization_nonce: number(data, 342),
         })
     }
 
@@ -212,7 +267,12 @@ impl Config {
         data[323] = u8::from(self.pending_active);
         data[324..332].copy_from_slice(&self.recovery_cooldown_until.to_le_bytes());
         data[332] = self.target_kind;
-        data[333] = u8::from(self.target_pinned);
+        // Bit 1 advertises guardian-side approval invalidation support.
+        // Old immutable deployments wrote only bit 0 and cannot safely use
+        // reusable signed operating envelopes.
+        data[333] = u8::from(self.target_pinned) | 2;
+        data[334..342].copy_from_slice(&self.admin_recovery_expires_slot.to_le_bytes());
+        data[342..350].copy_from_slice(&self.authorization_nonce.to_le_bytes());
         Ok(())
     }
 }
@@ -230,6 +290,9 @@ fn require(yes: bool, reason: &'static str) -> ProgramResult {
         msg!("gf-config-guard: {}", reason);
         Err(ProgramError::InvalidArgument)
     }
+}
+fn admin_recovery_blocked(config: &Config, now: u64) -> bool {
+    config.admin_recovery_expires_slot != 0 && now <= config.admin_recovery_expires_slot
 }
 fn immutable_demo_loader(owner: &Pubkey) -> bool {
     *owner == solana_program::bpf_loader::id()
@@ -406,6 +469,9 @@ pub fn proposal_pda(program_id: &Pubkey, config: &Pubkey, id: u64) -> (Pubkey, u
 pub fn target_pin_pda(program_id: &Pubkey, config: &Pubkey) -> (Pubkey, u8) {
     Pubkey::find_program_address(&[TARGET_PIN_SEED, config.as_ref()], program_id)
 }
+pub fn admin_recovery_pda(program_id: &Pubkey, config: &Pubkey) -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[ADMIN_RECOVERY_SEED, config.as_ref()], program_id)
+}
 
 fn target_code_snapshot(
     target: &AccountInfo,
@@ -538,6 +604,12 @@ pub fn process_instruction(
         10 if rest.is_empty() => emergency_freeze(program_id, &mut it),
         11 => return_propose(program_id, &mut it, rest),
         12 if rest.is_empty() => return_execute(program_id, &mut it),
+        13 => rotate_admin(program_id, &mut it, rest),
+        14 => rotate_council(program_id, &mut it, rest),
+        15 => start_admin_recovery(program_id, &mut it, rest),
+        16 => veto_admin_recovery(program_id, &mut it, rest),
+        17 => finalize_admin_recovery(program_id, &mut it, rest),
+        18 => invalidate_operator_approvals(program_id, &mut it, rest),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }
@@ -548,6 +620,38 @@ fn load_config(program_id: &Pubkey, account: &AccountInfo) -> Result<Config, Pro
     let (key, bump) = config_pda(program_id, &value.target_state);
     require(key == *account.key && bump == value.bump, "config PDA")?;
     Ok(value)
+}
+
+// Operator authorization has its own generation. It must not change recovery
+// nonces or epochs: a compromised admin must not invalidate a signed recovery.
+// min_executable_id retires every existing proposal, including already Acked.
+fn invalidate_operator_approvals<'a, 'b>(
+    program_id: &Pubkey,
+    it: &mut std::slice::Iter<'b, AccountInfo<'a>>,
+    data: &[u8],
+) -> ProgramResult {
+    require(data.len() == 8, "expected authorization nonce")?;
+    let config_ai = next_account_info(it)?;
+    let guardian = next_account_info(it)?;
+    let mut config = load_config(program_id, config_ai)?;
+    require(
+        guardian.is_signer && (*guardian.key == config.guardian || *guardian.key == config.admin),
+        "current guardian or admin required",
+    )?;
+    let now = Clock::get()?.slot;
+    require(!config.pending_active, "guardian recovery pending")?;
+    require(
+        !admin_recovery_blocked(&config, now),
+        "admin recovery pending",
+    )?;
+    require(
+        number(data, 0) == config.authorization_nonce,
+        "authorization nonce changed",
+    )?;
+    config.revoke_operator_signatures()?;
+    config.min_executable_id = config.next_id;
+    config.pack(&mut config_ai.try_borrow_mut_data()?)?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -657,10 +761,12 @@ fn init<'a, 'b>(
         None
     };
     let target_pinned = pin_accounts.is_some();
+    require(delay_slots >= 300, "delay must be >= 300 slots")?;
     require(
-        delay_slots > 0 && recovery_delay_slots > 0 && payer.is_signer && admin.is_signer,
-        "bad initialization",
+        recovery_delay_slots >= 3000 && recovery_delay_slots >= delay_slots,
+        "recovery delay must be >= 3000 slots and >= delay",
     )?;
+    require(payer.is_signer && admin.is_signer, "bad initialization")?;
     validate_roles(*admin.key, *guardian.key, recovery)?;
     require(
         *system.key == system_program::id() && target.executable && state.owner == target.key,
@@ -801,6 +907,8 @@ fn init<'a, 'b>(
         recovery_cooldown_until: 0,
         target_kind,
         target_pinned,
+        admin_recovery_expires_slot: 0,
+        authorization_nonce: 0,
     }
     .pack(&mut config_ai.try_borrow_mut_data()?)?;
     Ok(())
@@ -817,6 +925,11 @@ fn propose<'a, 'b>(
     let proposal_ai = next_account_info(it)?;
     let system = next_account_info(it)?;
     let mut config = load_config(program_id, config_ai)?;
+    require(
+        !admin_recovery_blocked(&config, Clock::get()?.slot),
+        "admin recovery pending",
+    )?;
+    require(!config.pending_active, "guardian recovery pending")?;
     require(
         admin.is_signer && *admin.key == config.admin && *system.key == system_program::id(),
         "admin signature",
@@ -871,6 +984,11 @@ fn ack<'a, 'b>(
     let config_ai = next_account_info(it)?;
     let proposal_ai = next_account_info(it)?;
     let mut config = load_config(program_id, config_ai)?;
+    require(
+        !admin_recovery_blocked(&config, Clock::get()?.slot),
+        "admin recovery pending",
+    )?;
+    require(!config.pending_active, "guardian recovery pending")?;
     require(
         guardian.is_signer && *guardian.key == config.guardian,
         "guardian signature",
@@ -937,6 +1055,11 @@ fn execute<'a, 'b>(
     let state = next_account_info(it)?;
     let target = next_account_info(it)?;
     let mut config = load_config(program_id, config_ai)?;
+    require(
+        !admin_recovery_blocked(&config, Clock::get()?.slot),
+        "admin recovery pending",
+    )?;
+    require(!config.pending_active, "guardian recovery pending")?;
     let mut proposal = load_proposal(program_id, proposal_ai, config_ai.key)?;
     if config.target_pinned {
         require(
@@ -1108,6 +1231,10 @@ fn repin_target<'a, 'b>(
     let pin_ai = next_account_info(it)?;
     let mut config = load_config(program_id, config_ai)?;
     require(
+        !admin_recovery_blocked(&config, Clock::get()?.slot),
+        "admin recovery pending",
+    )?;
+    require(
         config.target_pinned
             && (config.target_kind == TARGET_DEMO || config.target_kind == TARGET_SOLEND_MARKET)
             && admin.is_signer
@@ -1138,8 +1265,13 @@ fn repin_target<'a, 'b>(
     pin.upgrade_authority = authority;
     pin.pack(&mut pin_ai.try_borrow_mut_data()?)?;
     // An Ack made for the old target ABI must never survive a code repin.
+    config.revoke_operator_signatures()?;
     config.epoch = config
         .epoch
+        .checked_add(1)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    config.next_recovery_nonce = config
+        .next_recovery_nonce
         .checked_add(1)
         .ok_or(ProgramError::ArithmeticOverflow)?;
     config.min_executable_id = config.next_id;
@@ -1249,6 +1381,10 @@ fn rotate_guardian<'a, 'b>(
     let config_ai = next_account_info(it)?;
     let mut config = load_config(program_id, config_ai)?;
     require(
+        !admin_recovery_blocked(&config, Clock::get()?.slot),
+        "admin recovery pending",
+    )?;
+    require(
         admin.is_signer
             && *admin.key == config.admin
             && guardian.is_signer
@@ -1260,12 +1396,342 @@ fn rotate_guardian<'a, 'b>(
     validate_roles(config.admin, *new_guardian.key, config.recovery)?;
     config.guardian = *new_guardian.key;
     config.pending_active = false;
+    config.revoke_operator_signatures()?;
+    config.epoch = config
+        .epoch
+        .checked_add(1)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    config.next_recovery_nonce = config
+        .next_recovery_nonce
+        .checked_add(1)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    config.min_executable_id = config.next_id;
+    config.pack(&mut config_ai.try_borrow_mut_data()?)?;
+    Ok(())
+}
+
+fn rotate_admin<'a, 'b>(
+    program_id: &Pubkey,
+    it: &mut std::slice::Iter<'b, AccountInfo<'a>>,
+    data: &[u8],
+) -> ProgramResult {
+    require(data.len() == 48, "new admin, epoch and deadline required")?;
+    let config_ai = next_account_info(it)?;
+    let outgoing = next_account_info(it)?;
+    let guardian = next_account_info(it)?;
+    let incoming = next_account_info(it)?;
+    let mut config = load_config(program_id, config_ai)?;
+    require(
+        !admin_recovery_blocked(&config, Clock::get()?.slot),
+        "admin recovery pending",
+    )?;
+    require(!config.pending_active, "guardian recovery pending")?;
+    require(
+        outgoing.is_signer
+            && *outgoing.key == config.admin
+            && guardian.is_signer
+            && *guardian.key == config.guardian
+            && incoming.is_signer
+            && incoming.key.as_ref() == &data[0..32],
+        "planned admin rotation signatures",
+    )?;
+    require(number(data, 32) == config.epoch, "config epoch changed")?;
+    let now = Clock::get()?.slot;
+    require(
+        now <= number(data, 40)
+            && number(data, 40)
+                <= now
+                    .checked_add(config.recovery_delay_slots)
+                    .ok_or(ProgramError::ArithmeticOverflow)?,
+        "admin rotation signature expired or deadline too distant",
+    )?;
+    require(*incoming.key != config.admin, "admin unchanged")?;
+    validate_roles(*incoming.key, config.guardian, config.recovery)?;
+    config.admin = *incoming.key;
+    config.revoke_operator_signatures()?;
+    config.epoch = config
+        .epoch
+        .checked_add(1)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    config.next_recovery_nonce = config
+        .next_recovery_nonce
+        .checked_add(1)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    config.min_executable_id = config.next_id;
+    config.pack(&mut config_ai.try_borrow_mut_data()?)?;
+    Ok(())
+}
+
+fn rotate_council<'a, 'b>(
+    program_id: &Pubkey,
+    it: &mut std::slice::Iter<'b, AccountInfo<'a>>,
+    data: &[u8],
+) -> ProgramResult {
+    require(
+        data.len() == 112,
+        "new council, epoch and deadline required",
+    )?;
+    let config_ai = next_account_info(it)?;
+    let admin = next_account_info(it)?;
+    let guardian = next_account_info(it)?;
+    let mut config = load_config(program_id, config_ai)?;
+    require(
+        !admin_recovery_blocked(&config, Clock::get()?.slot),
+        "admin recovery pending",
+    )?;
+    require(!config.pending_active, "guardian recovery pending")?;
+    require(
+        admin.is_signer
+            && *admin.key == config.admin
+            && guardian.is_signer
+            && *guardian.key == config.guardian,
+        "admin and guardian must rotate council",
+    )?;
+    require(number(data, 96) == config.epoch, "config epoch changed")?;
+    let now = Clock::get()?.slot;
+    require(
+        now <= number(data, 104)
+            && number(data, 104)
+                <= now
+                    .checked_add(config.recovery_delay_slots)
+                    .ok_or(ProgramError::ArithmeticOverflow)?,
+        "council rotation signature expired or deadline too distant",
+    )?;
+    let replacement = [key(data, 0), key(data, 32), key(data, 64)];
+    validate_roles(config.admin, config.guardian, replacement)?;
+    require(replacement != config.recovery, "council unchanged")?;
+    for (old, new) in config.recovery.iter().zip(replacement.iter()) {
+        if old != new {
+            require(
+                it.as_slice()
+                    .iter()
+                    .any(|account| account.is_signer && account.key == new),
+                "each incoming council key must accept by signing",
+            )?;
+        }
+    }
+    config.recovery = replacement;
+    config.revoke_operator_signatures()?;
+    config.epoch = config
+        .epoch
+        .checked_add(1)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    config.next_recovery_nonce = config
+        .next_recovery_nonce
+        .checked_add(1)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    config.min_executable_id = config.next_id;
+    config.pack(&mut config_ai.try_borrow_mut_data()?)?;
+    Ok(())
+}
+
+fn load_admin_recovery(
+    program_id: &Pubkey,
+    config: &Pubkey,
+    plan_ai: &AccountInfo,
+) -> Result<AdminRecovery, ProgramError> {
+    require(plan_ai.owner == program_id, "admin recovery owner mismatch")?;
+    let plan = AdminRecovery::unpack(&plan_ai.try_borrow_data()?)?;
+    let (key, bump) = admin_recovery_pda(program_id, config);
+    require(
+        *plan_ai.key == key && plan.bump == bump && plan.config == *config,
+        "admin recovery PDA mismatch",
+    )?;
+    Ok(plan)
+}
+
+// The outgoing administrator is deliberately not a vetoer. An adversary who
+// stole that key must not be able to keep the protocol permanently unmanageable.
+fn start_admin_recovery<'a, 'b>(
+    program_id: &Pubkey,
+    it: &mut std::slice::Iter<'b, AccountInfo<'a>>,
+    data: &[u8],
+) -> ProgramResult {
+    require(
+        data.len() == 56,
+        "admin recovery expects replacement, nonce, deadline, epoch",
+    )?;
+    let config_ai = next_account_info(it)?;
+    let plan_ai = next_account_info(it)?;
+    let guardian = next_account_info(it)?;
+    let council_a = next_account_info(it)?;
+    let council_b = next_account_info(it)?;
+    let incoming = next_account_info(it)?;
+    let system = next_account_info(it)?;
+    let mut config = load_config(program_id, config_ai)?;
+    let replacement = key(data, 0);
+    let nonce = number(data, 32);
+    let deadline = number(data, 40);
+    let expected_epoch = number(data, 48);
+    let now = Clock::get()?.slot;
+    require(!config.pending_active, "guardian recovery pending")?;
+    require(now >= config.recovery_cooldown_until, "recovery cooldown")?;
+    require(
+        guardian.is_signer
+            && guardian.is_writable
+            && *guardian.key == config.guardian
+            && council_a.is_signer
+            && council_b.is_signer
+            && council_a.key != council_b.key
+            && config.recovery.contains(council_a.key)
+            && config.recovery.contains(council_b.key)
+            && incoming.is_signer
+            && *incoming.key == replacement,
+        "guardian, two current council members and incoming admin must sign",
+    )?;
+    require(*system.key == system_program::id(), "bad system program")?;
+    require(replacement != config.admin, "admin unchanged")?;
+    validate_roles(replacement, config.guardian, config.recovery)?;
+    require(expected_epoch == config.epoch, "config epoch changed")?;
+    require(
+        nonce == config.next_recovery_nonce,
+        "wrong admin recovery nonce",
+    )?;
+    require(
+        now <= deadline
+            && deadline
+                <= now
+                    .checked_add(config.recovery_delay_slots)
+                    .ok_or(ProgramError::ArithmeticOverflow)?,
+        "admin recovery signature expired or deadline too distant",
+    )?;
+    let (plan_key, bump) = admin_recovery_pda(program_id, config_ai.key);
+    require(*plan_ai.key == plan_key, "admin recovery PDA mismatch")?;
+    if plan_ai.owner == program_id {
+        let old = load_admin_recovery(program_id, config_ai.key, plan_ai)?;
+        require(
+            old.status != PENDING
+                || old.epoch != config.epoch
+                || now
+                    > old
+                        .ready_slot
+                        .checked_add(config.recovery_delay_slots)
+                        .ok_or(ProgramError::ArithmeticOverflow)?,
+            "admin recovery request still active",
+        )?;
+    } else {
+        create_pda(
+            guardian,
+            plan_ai,
+            system,
+            program_id,
+            ADMIN_RECOVERY_LEN,
+            &[ADMIN_RECOVERY_SEED, config_ai.key.as_ref(), &[bump]],
+        )?;
+    }
+    let ready_slot = now
+        .checked_add(config.recovery_delay_slots)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    config.admin_recovery_expires_slot = ready_slot
+        .checked_add(config.recovery_delay_slots)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    // Starting recovery is a safety event, not merely a timer: revoke every
+    // previously acknowledged proposal before the lost admin can execute it.
+    config.revoke_operator_signatures()?;
     config.epoch = config
         .epoch
         .checked_add(1)
         .ok_or(ProgramError::ArithmeticOverflow)?;
     config.min_executable_id = config.next_id;
+    AdminRecovery {
+        bump,
+        status: PENDING,
+        config: *config_ai.key,
+        replacement,
+        nonce,
+        ready_slot,
+        epoch: config.epoch,
+    }
+    .pack(&mut plan_ai.try_borrow_mut_data()?)?;
+    config.next_recovery_nonce = nonce
+        .checked_add(1)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
     config.pack(&mut config_ai.try_borrow_mut_data()?)?;
+    msg!(
+        "gf-config-guard: admin recovery started nonce={} ready={}",
+        nonce,
+        ready_slot
+    );
+    Ok(())
+}
+
+fn veto_admin_recovery<'a, 'b>(
+    program_id: &Pubkey,
+    it: &mut std::slice::Iter<'b, AccountInfo<'a>>,
+    data: &[u8],
+) -> ProgramResult {
+    require(data.len() == 8, "admin recovery veto expects nonce")?;
+    let config_ai = next_account_info(it)?;
+    let plan_ai = next_account_info(it)?;
+    let guardian = next_account_info(it)?;
+    let mut config = load_config(program_id, config_ai)?;
+    let mut plan = load_admin_recovery(program_id, config_ai.key, plan_ai)?;
+    require(
+        plan.status == PENDING && plan.nonce == number(data, 0),
+        "admin recovery not pending",
+    )?;
+    require(
+        guardian.is_signer && *guardian.key == config.guardian,
+        "current guardian must veto",
+    )?;
+    let now = Clock::get()?.slot;
+    require(now < plan.ready_slot, "admin recovery veto window ended")?;
+    plan.status = CANCELLED;
+    plan.pack(&mut plan_ai.try_borrow_mut_data()?)?;
+    config.admin_recovery_expires_slot = 0;
+    config.recovery_cooldown_until = now
+        .checked_add(config.recovery_delay_slots)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    config.pack(&mut config_ai.try_borrow_mut_data()?)?;
+    Ok(())
+}
+
+fn finalize_admin_recovery<'a, 'b>(
+    program_id: &Pubkey,
+    it: &mut std::slice::Iter<'b, AccountInfo<'a>>,
+    data: &[u8],
+) -> ProgramResult {
+    require(data.len() == 8, "admin recovery finalize expects nonce")?;
+    let config_ai = next_account_info(it)?;
+    let plan_ai = next_account_info(it)?;
+    let mut config = load_config(program_id, config_ai)?;
+    let mut plan = load_admin_recovery(program_id, config_ai.key, plan_ai)?;
+    require(
+        plan.status == PENDING
+            && plan.nonce == number(data, 0)
+            && plan.epoch == config.epoch
+            && !config.pending_active,
+        "admin recovery stale or not pending",
+    )?;
+    let now = Clock::get()?.slot;
+    require(now >= plan.ready_slot, "admin recovery delay not elapsed")?;
+    require(
+        now <= plan
+            .ready_slot
+            .checked_add(config.recovery_delay_slots)
+            .ok_or(ProgramError::ArithmeticOverflow)?,
+        "admin recovery execution window expired",
+    )?;
+    validate_roles(plan.replacement, config.guardian, config.recovery)?;
+    config.admin = plan.replacement;
+    config.revoke_operator_signatures()?;
+    config.next_recovery_nonce = config
+        .next_recovery_nonce
+        .checked_add(1)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    config.epoch = config
+        .epoch
+        .checked_add(1)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    config.min_executable_id = config.next_id;
+    config.admin_recovery_expires_slot = 0;
+    config.pack(&mut config_ai.try_borrow_mut_data()?)?;
+    plan.status = EXECUTED;
+    plan.pack(&mut plan_ai.try_borrow_mut_data()?)?;
+    msg!(
+        "gf-config-guard: admin recovery finalized nonce={}",
+        plan.nonce
+    );
     Ok(())
 }
 
@@ -1280,6 +1746,10 @@ fn start_recovery<'a, 'b>(
     let council_b = next_account_info(it)?;
     let new_guardian = next_account_info(it)?;
     let mut config = load_config(program_id, config_ai)?;
+    require(
+        !admin_recovery_blocked(&config, Clock::get()?.slot),
+        "admin recovery pending",
+    )?;
     let candidate = key(data, 0);
     let nonce = number(data, 32);
     let deadline = number(data, 40);
@@ -1308,6 +1778,8 @@ fn start_recovery<'a, 'b>(
     )?;
     require(nonce == config.next_recovery_nonce, "recovery nonce")?;
     config.pending_active = true;
+    config.revoke_operator_signatures()?;
+    config.min_executable_id = config.next_id;
     config.pending_guardian = candidate;
     config.pending_nonce = nonce;
     config.pending_ready_slot = now
@@ -1365,6 +1837,11 @@ fn finalize_recovery<'a, 'b>(
     )?;
     config.guardian = config.pending_guardian;
     config.pending_active = false;
+    config.revoke_operator_signatures()?;
+    config.next_recovery_nonce = config
+        .next_recovery_nonce
+        .checked_add(1)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
     config.epoch = config
         .epoch
         .checked_add(1)
@@ -1480,6 +1957,10 @@ fn return_propose<'a, 'b>(
     let target = next_account_info(it)?;
     let mut config = load_config(program_id, config_ai)?;
     require(
+        !admin_recovery_blocked(&config, Clock::get()?.slot),
+        "admin recovery pending",
+    )?;
+    require(
         !config.pending_active,
         "recovery pending; return is blocked",
     )?;
@@ -1565,6 +2046,10 @@ fn return_execute<'a, 'b>(
     let target = next_account_info(it)?;
     let recipient_ai = next_account_info(it)?;
     let config = load_config(program_id, config_ai)?;
+    require(
+        !admin_recovery_blocked(&config, Clock::get()?.slot),
+        "admin recovery pending",
+    )?;
     require(
         !config.pending_active,
         "recovery pending; return is blocked",
