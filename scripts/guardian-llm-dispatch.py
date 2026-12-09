@@ -19,6 +19,7 @@ def sibling(name: str):
 
 cases = sibling("guardian-cases.py")
 router = sibling("guardian-llm-route.py")
+MAX_INVALID_MODEL_ATTEMPTS = 3
 
 
 def initialize(db: sqlite3.Connection) -> None:
@@ -41,7 +42,9 @@ def initialize(db: sqlite3.Connection) -> None:
 
 def pending(db: sqlite3.Connection) -> list[tuple[str, str, str, int]]:
     return db.execute("""
-        SELECT a.genesis_hash, a.case_id, a.signature, COALESCE(l.attempts, 0)
+        SELECT a.genesis_hash, a.case_id, a.signature,
+               CASE WHEN l.last_error='rejected_model_output'
+                    THEN COALESCE(l.attempts, 0) ELSE 0 END
         FROM case_actions a
         JOIN discord_alert_delivery d
           ON d.genesis_hash=a.genesis_hash AND d.case_id=a.case_id
@@ -69,7 +72,9 @@ def process_one(db: sqlite3.Connection, args: argparse.Namespace,
         elif result.get("discord_delivered") and result.get("llm_status") == "schema_validated":
             status, message_id = "delivered", result["discord_message_id"]
         elif result.get("llm_status") == "rejected_model_output":
-            status, error = "rejected", "rejected_model_output"
+            status = "retry" if attempts < MAX_INVALID_MODEL_ATTEMPTS else "rejected"
+            error = "rejected_model_output"
+            next_attempt = time.time_ns() + min(60, 2 ** attempts) * 1_000_000_000
         else:
             status, error = "skipped", result.get("reason", "not_reviewed")
     except (OSError, ValueError, sqlite3.Error) as failure:
